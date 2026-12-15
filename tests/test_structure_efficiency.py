@@ -67,7 +67,7 @@ def test_dimensionless_worksheet_keeps_late_rows_and_separators(tmp_path, monkey
     def materialize(*_args, **_kwargs):
         pytest.fail("The ordinary path should not materialize an openpyxl workbook")
 
-    monkeypatch.setattr(openpyxl, "load_workbook", materialize)
+    monkeypatch.setattr("messy_xlsx.detection.structure_analyzer.load_workbook", materialize)
     result = StructureAnalyzer().analyze(path, "Report")
     assert result.data_end_row == 2201
     assert result.data_end_col == 3

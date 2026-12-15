@@ -51,3 +51,29 @@ def test_invalid_peak_limit_fails_before_running_workers(monkeypatch, capsys, in
         _benchmark(monkeypatch, [], "--max-peak-mib", invalid)
     assert error.value.code == 2
     assert "--max-peak-mib" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("invalid", ["0", "-1", "nan", "inf"])
+def test_invalid_elapsed_limit_fails_before_running_workers(monkeypatch, capsys, invalid):
+    with pytest.raises(SystemExit) as error:
+        _benchmark(monkeypatch, [], "--max-seconds", invalid)
+    assert error.value.code == 2
+    assert "--max-seconds" in capsys.readouterr().err
+
+
+def test_elapsed_limit_is_inclusive_and_reports_both_failures(monkeypatch, capsys):
+    _benchmark(monkeypatch, [98, 100, 104], "--max-seconds", "0.5")
+    assert json.loads(capsys.readouterr().out)["highest_peak_mib"] == 104
+    with pytest.raises(SystemExit) as error:
+        _benchmark(monkeypatch, [98, 100, 104], "--max-seconds", "0.49999", "--max-peak-mib", "103")
+    assert error.value.code == 1
+    result = capsys.readouterr()
+    assert json.loads(result.out)["seconds"] == 0.5
+    assert "--max-seconds" in result.err and "--max-peak-mib" in result.err
+
+
+@pytest.mark.parametrize("args", [("--mode", "range"), ("--cell-range", "B2:D3")])
+def test_cell_range_is_used_only_for_range_benchmarks(monkeypatch, args):
+    with pytest.raises(SystemExit) as error:
+        _benchmark(monkeypatch, [], *args)
+    assert error.value.code == 2

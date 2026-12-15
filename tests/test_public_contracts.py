@@ -40,6 +40,7 @@ PUBLIC_TYPES = [
     "SheetConfig",
     "SheetError",
     "SheetInfo",
+    "SheetViews",
     "StructureError",
     "StructureInfo",
     "UnsupportedFunctionError",
@@ -47,6 +48,7 @@ PUBLIC_TYPES = [
 PUBLIC_FUNCTIONS = [
     "analyze_excel",
     "analyze_structure",
+    "formula_cache_counts",
     "read_all_sheets",
     "read_excel",
     "read_excel_tables",

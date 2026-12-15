@@ -38,7 +38,7 @@ def test_native_values_survive_mixed_columns_and_offset_headers(strategy, monkey
     def no_fallback(*args, **kwargs):
         pytest.fail("ordinary cached values should not load an openpyxl workbook")
 
-    monkeypatch.setattr(openpyxl, "load_workbook", no_fallback)
+    monkeypatch.setattr("messy_xlsx.parsing.xlsx_handler.load_workbook", no_fallback)
     frame = XLSXHandler().parse(
         source, "Sheet", ParseOptions(merge_strategy=strategy, skip_rows=1, na_values=["unknown"])
     )
@@ -157,13 +157,13 @@ def test_sparse_range_reads_only_window_and_skips_grouped_hidden_columns(monkeyp
     sheet["XFD1048576"] = "outside"
     source = _save(workbook)
 
-    load = openpyxl.load_workbook
+    from messy_xlsx.parsing.xlsx_handler import load_workbook as load
 
     def read_only(*args, **kwargs):
         assert kwargs["read_only"] is True
         return load(*args, **kwargs)
 
-    monkeypatch.setattr(openpyxl, "load_workbook", read_only)
+    monkeypatch.setattr("messy_xlsx.parsing.xlsx_handler.load_workbook", read_only)
     options = ParseOptions(cell_range="A1:E3", ignore_hidden=True, data_only=False)
     frame = XLSXHandler().parse(source, "Sheet", options)
     assert list(frame.columns) == ["Region", "Total"]

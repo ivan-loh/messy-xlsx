@@ -5,9 +5,9 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable
 from io import BytesIO
-from typing import IO, TypeVar
+from typing import IO, Any, TypeVar
 from xml.parsers import expat
-from zipfile import BadZipFile, ZipFile
+from zipfile import BadZipFile, ZipFile, ZipInfo
 from zlib import error as ZlibError
 
 from defusedxml import ElementTree
@@ -93,6 +93,24 @@ def repaired_xml_stream(stream: IO[bytes]) -> BytesIO:
     if len(data) > _MAX_REPAIR_BYTES:
         raise ValueError("Malformed XML part exceeds the repair limit")
     return BytesIO(_repaired_xml(data))
+
+
+class WorkbookXMLRepair:
+    """Supply repaired workbook metadata on retry without copying the ZIP or its sheets."""
+
+    def __init__(self, archive: ZipFile) -> None:
+        self._archive = archive
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._archive, name)
+
+    def read(self, name: str | ZipInfo, pwd: bytes | None = None) -> bytes:
+        if name != "xl/workbook.xml":
+            return self._archive.read(name, pwd)
+        with self._archive.open(name, pwd=pwd) as xml, repaired_xml_stream(xml) as clean:
+            data = clean.getvalue()
+        ElementTree.fromstring(data, forbid_dtd=True)
+        return data
 
 
 def read_xml_part(archive: ZipFile, target: str, read: Callable[[IO[bytes]], _T]) -> _T:

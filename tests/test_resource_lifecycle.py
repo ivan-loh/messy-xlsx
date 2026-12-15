@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, ClassVar
@@ -98,6 +99,9 @@ class _TrackingWorkbook:
 
     def get_sheet(self, _name: str) -> _TrackingSheet:
         return _TrackingSheet(self)
+
+    def _share_worksheet(self, _name: str, *, tables: bool = False) -> nullcontext[None]:
+        return nullcontext()
 
     def get_structure(self, _name: str) -> object:
         self.raise_if_requested("analysis")
@@ -318,7 +322,7 @@ def test_structure_analyzer_closes_workbook_when_detection_helper_raises(
         raise _ExpectedFailure("data-region detection")
 
     monkeypatch.setattr(
-        structure_analyzer_module.openpyxl,
+        structure_analyzer_module,
         "load_workbook",
         lambda *_args, **_kwargs: loaded_workbook,
     )
@@ -347,7 +351,7 @@ def test_xlsx_openpyxl_parse_closes_workbook_when_worksheet_reading_raises(
         raise _ExpectedFailure("worksheet read")
 
     monkeypatch.setattr(
-        xlsx_handler_module.openpyxl,
+        xlsx_handler_module,
         "load_workbook",
         lambda *_args, **_kwargs: loaded_workbook,
     )
@@ -376,7 +380,7 @@ def test_xlsx_sheet_name_fallback_closes_workbook_when_sheetnames_raise(
 
     monkeypatch.setattr(xlsx_handler_module, "load_calamine_workbook", fail_calamine)
     monkeypatch.setattr(
-        xlsx_handler_module.openpyxl,
+        xlsx_handler_module,
         "load_workbook",
         lambda *_args, **_kwargs: loaded_workbook,
     )

@@ -114,7 +114,7 @@ def test_native_read_uses_hidden_coordinates_despite_incompatible_metadata(
     def unexpected_load(*args, **kwargs):
         pytest.fail("A cached read with known visibility should reuse the native sheet")
 
-    monkeypatch.setattr(openpyxl, "load_workbook", unexpected_load)
+    monkeypatch.setattr("messy_xlsx.parsing.xlsx_handler.load_workbook", unexpected_load)
     with MessyWorkbook(source) as workbook:
         frame = workbook.to_dataframe("Orders", config=SheetConfig(normalize=False))
         complete = workbook.to_dataframe(

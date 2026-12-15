@@ -22,9 +22,13 @@ from openpyxl.utils import coordinate_to_tuple, range_boundaries
 from openpyxl.xml.constants import MAX_COLUMN, SHEET_MAIN_NS
 from python_calamine import CalamineError
 
+from messy_xlsx._excel_reader import load_workbook
 from messy_xlsx._ooxml import has_pivot_table, read_xml_part, worksheet_paths
 from messy_xlsx._source import SourceHandle, SourceInput
+from messy_xlsx._window import requires_xml_text
 from messy_xlsx._worksheet import (
+    _SheetRead,
+    active_worksheet,
     calamine_sheet,
     mark_worksheet_validated,
     merged_ranges,
@@ -164,10 +168,13 @@ class StructureAnalyzer:
         file_path = handle.path
 
         # Only use cache for file paths (not file-like objects)
-        if file_path is not None and not force:
+        # Table extraction needs the actual validated cell range. A cached
+        # structure alone cannot tell us whether dense decoding was safe.
+        pending = active_worksheet(handle, sheet)
+        if file_path is not None and not force and not (pending and pending.tables):
             cached = self.cache.get(file_path, sheet, variant=cache_variant)
             if cached:
-                mark_worksheet_validated(handle, sheet)
+                mark_worksheet_validated(handle, sheet, cached)
                 return cached
 
         sample = self._read_sample(handle, sheet)
@@ -213,6 +220,7 @@ class StructureAnalyzer:
             is_empty=sample.is_empty,
         )
 
+        mark_worksheet_validated(handle, sheet, result)
         # Only cache for file paths
         if file_path:
             self.cache.put(file_path, sheet, result, variant=cache_variant)
@@ -232,7 +240,9 @@ class StructureAnalyzer:
                             detection_phase="sheet_lookup",
                         )
                     target = targets[sheet]
-                    sparse, hidden_end = self._inspect_xml(archive, target)
+                    sparse, hidden_end = self._inspect_xml(
+                        archive, target, active_worksheet(handle, sheet)
+                    )
             except StructureError:
                 raise
             except BadZipFile:
@@ -266,10 +276,11 @@ class StructureAnalyzer:
                     f"Cannot read worksheet layout: {exc}", sheet=sheet, detection_phase="layout"
                 ) from exc
 
-        mark_worksheet_validated(handle, sheet)
         return sample
 
-    def _inspect_xml(self, archive: ZipFile, target: str) -> tuple[bool, int | None]:
+    def _inspect_xml(
+        self, archive: ZipFile, target: str, pending: _SheetRead | None = None
+    ) -> tuple[bool, int | None]:
         """Check sparse bounds and locate the last block with possible visibility flags.
 
         The second result is zero for no flags or None for an unknown bound.
@@ -307,6 +318,18 @@ class StructureAnalyzer:
                 position += len(block)
                 chunk = carry + block
                 carry = chunk[-32:]
+                # XML ranges preserve literal escape sequences and reject bad
+                # boolean or ISO-date encodings that the native reader accepts.
+                if (
+                    pending
+                    and pending.tables
+                    and pending.native_tables
+                    and (
+                        requires_xml_text(chunk)
+                        or any(token in chunk for token in (b'"b"', b"'b'", b'"d"', b"'d'"))
+                    )
+                ):
+                    pending.native_tables = False
                 # DTD defaults can affect rows after the final literal flag.
                 if validator.StartElementHandler is not None and b"<!DOCTYPE" in chunk:
                     full_layout = True
@@ -365,9 +388,7 @@ class StructureAnalyzer:
         with ExitStack() as resources:
             try:
                 source = resources.enter_context(handle.open_backend(ooxml=True))
-                workbook = openpyxl.load_workbook(
-                    source, read_only=True, data_only=True, keep_links=False
-                )
+                workbook = load_workbook(source, read_only=True, data_only=True, keep_links=False)
             except Exception as exc:
                 raise StructureError(
                     f"Cannot open file for analysis: {exc}", sheet=sheet, detection_phase="open"

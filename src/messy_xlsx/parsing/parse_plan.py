@@ -108,6 +108,9 @@ class ParsePlan:
             data_only=self.data_only,
             auto_detect_header=self.auto_detect_header,
             infer_csv_numbers="numbers" not in self.skip_normalization_steps,
+            _csv_grouped_dots=self.normalize
+            and self.thousands_separator == "."
+            and "numbers" not in self.skip_normalization_steps,
             csv_text_columns=tuple(
                 name
                 for name, hint in self.type_hints

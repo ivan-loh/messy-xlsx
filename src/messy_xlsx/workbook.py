@@ -15,8 +15,9 @@ from typing import Any, BinaryIO
 import openpyxl
 import pandas as pd
 
+from messy_xlsx._excel_reader import load_workbook
 from messy_xlsx._source import BackendSource, SourceHandle, describe_source
-from messy_xlsx._worksheet import share_worksheet
+from messy_xlsx._worksheet import share_workbook, share_worksheet
 from messy_xlsx.cache import get_structure_cache
 from messy_xlsx.detection.format_detector import is_delimited_table
 from messy_xlsx.detection.structure_analyzer import StructureAnalyzer
@@ -65,6 +66,7 @@ class MessyWorkbook:
         self._sheet_config = sheet_config or SheetConfig()
         self._formula_config = formula_config or FormulaConfig()
 
+        self._default_registry = registry is None
         self._registry = registry if registry is not None else HandlerRegistry()
         self._analyzer = StructureAnalyzer(get_structure_cache())
 
@@ -84,7 +86,8 @@ class MessyWorkbook:
         self._cached_wb_source: BinaryIO | None = None
 
         try:
-            self._initialize_source(default_registry=registry is None)
+            with share_workbook(enabled=self._default_registry, initializing=True):
+                self._initialize_source()
         except BaseException:
             self.close()
             raise
@@ -99,7 +102,7 @@ class MessyWorkbook:
         with self._source_handle.open_legacy() as source:
             yield source
 
-    def _initialize_source(self, *, default_registry: bool) -> None:
+    def _initialize_source(self) -> None:
         """Detect, inspect, and validate the source without taking ownership."""
 
         if self._source_handle.path is not None and not self._source_handle.path.exists():
@@ -162,7 +165,7 @@ class MessyWorkbook:
 
         # Get sheet names and validate file is readable
         with self._registry_source() as source:
-            if default_registry:
+            if self._default_registry:
                 self._sheet_names = self._registry.get_sheet_names(
                     source, format_type=self._format_info.format_type
                 )
@@ -251,23 +254,24 @@ class MessyWorkbook:
         """
         result = {}
         errors: list[SheetError] = []
-        for name in self._sheet_names:
-            try:
-                result[name] = self._parse_sheet(name, config)
-            except Exception as e:
-                logger.warning("Failed to parse sheet %r, skipping", name, exc_info=True)
-                if include_errors:
-                    context = {}
-                    if hasattr(e, "context"):
-                        context = e.context
-                    errors.append(
-                        SheetError(
-                            sheet_name=name,
-                            error_type=type(e).__name__,
-                            message=str(e),
-                            context=context,
+        with share_workbook(enabled=self._default_registry):
+            for name in self._sheet_names:
+                try:
+                    result[name] = self._parse_sheet(name, config)
+                except Exception as e:
+                    logger.warning("Failed to parse sheet %r, skipping", name, exc_info=True)
+                    if include_errors:
+                        context = {}
+                        if hasattr(e, "context"):
+                            context = e.context
+                        errors.append(
+                            SheetError(
+                                sheet_name=name,
+                                error_type=type(e).__name__,
+                                message=str(e),
+                                context=context,
+                            )
                         )
-                    )
         if include_errors:
             return result, errors
         return result
@@ -292,6 +296,7 @@ class MessyWorkbook:
         cell = ws.cell(row, col)
 
         resolved_value = cell.value
+        value_type = cell.data_type
 
         formula = None
         is_formula = False
@@ -305,7 +310,8 @@ class MessyWorkbook:
                 formula = cell.value
 
         if is_formula and self._formula_config.mode != FormulaEvaluationMode.DISABLED:
-            cached_value = self._get_cached_cell_value(sheet, row, col)
+            cached_cell = self._get_cached_cell(sheet, row, col)
+            cached_value = cached_cell.value
             resolved_value = cached_value
             mode = self._formula_config.mode
             if mode == FormulaEvaluationMode.ALWAYS_EVALUATE or (
@@ -318,12 +324,16 @@ class MessyWorkbook:
                     logger.debug(
                         "Formula evaluation failed for cell (%s, %d, %d): %s", sheet, row, col, e
                     )
+            # The formula cell is always typed "f". Only the data-only view
+            # records whether its saved result was an error or literal text.
+            if resolved_value is cached_value:
+                value_type = cached_cell.data_type
 
         # Identical strings can be typed errors or literal text. Preserve
         # that distinction even for strings such as "#N/A".
-        if cell.data_type == "e":
+        if value_type == "e":
             data_type = "error"
-        elif cell.data_type == "s" and isinstance(resolved_value, str):
+        elif value_type in ("s", "str", "inlineStr") and isinstance(resolved_value, str):
             data_type = "text"
         else:
             data_type = self._get_data_type(resolved_value)
@@ -370,6 +380,10 @@ class MessyWorkbook:
         if df.empty and recovery is not None:
             df = self._read_frame(sheet, recovery)
 
+        return self._finish_frame(df, plan)
+
+    @staticmethod
+    def _finish_frame(df: pd.DataFrame, plan: ParsePlan) -> pd.DataFrame:
         # Sanitize column names if requested
         if plan.sanitize_column_names:
             df.columns = unique_column_names(df.columns)
@@ -414,6 +428,10 @@ class MessyWorkbook:
                 format_type=self.format_type,
             )
 
+        return self._normalize_frame(df, plan)
+
+    @staticmethod
+    def _normalize_frame(df: pd.DataFrame, plan: ParsePlan) -> pd.DataFrame:
         if plan.normalize:
             pipeline = NormalizationPipeline(
                 decimal_separator=plan.decimal_separator,
@@ -429,9 +447,11 @@ class MessyWorkbook:
             )
         return df
 
-    def _share_worksheet(self, sheet: str, *, enabled: bool = True) -> AbstractContextManager[None]:
+    def _share_worksheet(
+        self, sheet: str, *, enabled: bool = True, tables: bool = False
+    ) -> AbstractContextManager[None]:
         if enabled and self.format_type in ("xlsx", "xlsm"):
-            return share_worksheet(self._source_handle, sheet)
+            return share_worksheet(self._source_handle, sheet, tables=tables)
         return nullcontext()
 
     def _analyze_structure(self, sheet: str, config: SheetConfig | None = None) -> StructureInfo:
@@ -476,7 +496,7 @@ class MessyWorkbook:
         else:
             source = path
         try:
-            return openpyxl.load_workbook(source, read_only=False, data_only=data_only), owned
+            return load_workbook(source, read_only=False, data_only=data_only), owned
         except BaseException:
             if owned is not None:
                 owned.close()
@@ -487,11 +507,11 @@ class MessyWorkbook:
         if self._wb is None:
             self._wb, self._wb_source = self._load_cell_workbook(data_only=False)
 
-    def _get_cached_cell_value(self, sheet: str, row: int, col: int) -> Any:
-        """Read a formula's cached result from a data-only workbook view."""
+    def _get_cached_cell(self, sheet: str, row: int, col: int) -> Any:
+        """Read a formula's cached result and type from a data-only workbook view."""
         if self._cached_wb is None:
             self._cached_wb, self._cached_wb_source = self._load_cell_workbook(data_only=True)
-        return self._cached_wb[sheet].cell(row, col).value
+        return self._cached_wb[sheet].cell(row, col)
 
     def _get_data_type(self, value: Any) -> str:
         """Determine data type string for a value."""

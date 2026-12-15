@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-15
+
+### Added
+
+- Added `MultiSheetParser.open_views()` and `SheetViews` for reading sheet
+  metadata, normalized data, data without number conversion and raw cells
+  together. The context manager closes the workbook on early exit.
+- Added benchmarks for combined views, explicit ranges and detected tables.
+
+### Changed
+
+- Reuse workbook and worksheet data within one read. Small, explicit XLSX
+  ranges can skip constructing unrelated cells. Eligible tables share a
+  single ordered traversal of the worksheet.
+
+### Fixed
+
+- Recover a missing or unreadable XLSX content-types manifest in memory
+  when the package links identify all required parts. The original workbook
+  remains unchanged.
+- Handle duplicate sheet visibility attributes during preview and table
+  reads, and close the archive if loading fails.
+- Preserve XML date and time semantics in optimized table reads, including
+  extreme serials and fractional seconds near rounding boundaries.
+- Report malformed cell coordinates outside a requested range and reject
+  non-finite numeric cells in table reads.
+
 ## [0.11.0] - 2026-12-15
 
 ### Added

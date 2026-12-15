@@ -156,9 +156,41 @@ above to keep the first record in a raw preview. For delimited text exports,
 raw previews keep blank records, padded numbers and literal text such as
 `N/A`.
 
+### Reading several views together
+
+Use `open_views()` when an upload needs the raw cells and both cleaned
+versions. It processes one sheet at a time and closes the workbook on exit.
+
+```python
+from messy_xlsx import MultiSheetParser
+
+with MultiSheetParser("data.xlsx").open_views() as sheets:
+    for views in sheets:
+        if views.normalized is None:
+            continue
+        print(views.info.name, views.normalized.shape)
+        print(views.raw.head(), views.numbers_off.head())
+```
+
+The three DataFrames can be edited independently. Holding on to every view
+also keeps its data in memory. For a single cleaned result, use
+`read_all_sheets()`.
+
+For a small preview with known coordinates, use
+`read_excel("data.xlsx", cell_range="B3:F23", auto_detect=False)`.
+This treats the first row of the selection as labels. Automatic detection
+still inspects the whole sheet for structure and locale.
+
+When the XLSX content-types manifest is missing or unreadable, the reader
+can use the workbook's internal links to recover the required metadata in
+memory. Recovery leaves the file untouched and stops if the required links
+are missing or ambiguous.
+
+### Normalization options
+
 Set `normalize_numbers=False`,
 `normalize_dates=False`, or `normalize_whitespace=False` to turn off individual
-steps. See the [parsing benchmarks](benchmarks/README.md) for timings, peak
+steps. See the [parsing benchmarks](https://github.com/ivan-loh/messy-xlsx/blob/main/benchmarks/README.md) for timings, peak
 memory and reproduction steps.
 
 ## Output

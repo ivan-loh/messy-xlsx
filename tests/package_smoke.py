@@ -59,6 +59,15 @@ def main():
         assert frame.equals(api.read_excel(str(path)))
         preserved = api.read_all_sheets(path, normalize_numbers=False)[info.name]
         assert list(preserved.itertuples(index=False, name=None)) == records
+        with parser.open_views() as views:
+            first, second = views
+        assert isinstance(first, api.SheetViews)
+        assert first.info == info and first.raw.equals(raw)
+        assert first.normalized.equals(frame) and first.numbers_off.equals(preserved)
+        assert second.raw.equals(values)
+        assert api.read_excel_tables(str(path))[0].equals(frame)
+        preview = api.read_excel(str(path), cell_range="A2:B4", auto_detect=False)
+        assert preview.equals(frame.head(2))
 
 
 if __name__ == "__main__":

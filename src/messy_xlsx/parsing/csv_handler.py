@@ -240,14 +240,38 @@ class CSVHandler(FormatHandler):
                 )
             names = range(first.shape[1])
 
+        # The Python engine parses "1.230" as a float even with decimal=",".
+        # Keep these fields intact for normalization, without treating dots in
+        # dates as grouping marks or disabling inference on unrelated columns.
+        grouped = options._csv_grouped_dots and not options._raw_csv
+        skip_footer = 0 if grouped else options.skip_footer
+        header = 0 if options.header_rows == 1 and not options._raw_csv else None
+        if grouped and options.skip_footer:
+            # The C engine only supports nrows. Count records in bounded chunks
+            # so a footer cannot affect inference, even with multiline fields.
+            with (
+                source.open_backend() as backend,
+                pd.read_csv(
+                    backend,
+                    encoding=encoding,
+                    delimiter=delimiter,
+                    skiprows=skip_rows,
+                    header=header,
+                    usecols=[0],
+                    dtype=str,
+                    chunksize=65536,
+                ) as chunks,
+            ):
+                limit = max(0, sum(len(chunk) for chunk in chunks) - options.skip_footer)
         with source.open_backend() as backend:
             return pd.read_csv(
                 backend,
                 names=names,
                 encoding=encoding,
                 delimiter=delimiter,
+                decimal="," if grouped else ".",
                 skiprows=skip_rows,
-                skipfooter=options.skip_footer,
+                skipfooter=skip_footer,
                 nrows=limit,
                 na_values=[""] if options._raw_csv else options.na_values or DEFAULT_NA_VALUES,
                 keep_default_na=not options._raw_csv,
@@ -256,8 +280,8 @@ class CSVHandler(FormatHandler):
                 # An over-wide first record can make pandas infer a row
                 # index, shifting every subsequent value under the wrong label.
                 index_col=False,
-                header=0 if options.header_rows == 1 and not options._raw_csv else None,
-                engine="python" if options.skip_footer else "c",
+                header=header,
+                engine="python" if skip_footer else "c",
                 on_bad_lines="warn",
             )
 

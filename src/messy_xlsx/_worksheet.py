@@ -1,7 +1,7 @@
 """Read a single worksheet without allocating workbook-wide cell objects."""
 
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import IO, Any
@@ -18,14 +18,88 @@ from messy_xlsx._ooxml import repaired_xml_stream, validate_worksheet
 from messy_xlsx._source import SourceHandle
 from messy_xlsx.cache import get_structure_cache
 from messy_xlsx.exceptions import FormatError
+from messy_xlsx.models import StructureInfo
+
+
+@dataclass
+class _BookRead:
+    resources: ExitStack
+    source: SourceHandle | None = None
+    identity: tuple[int, ...] | None = None
+    native: CalamineWorkbook | None = None
+    single_sheet: bool = False
+
+    def release(self) -> None:
+        self.native = None
+        self.resources.close()
+
+
+_active_book: ContextVar[_BookRead | None] = ContextVar("_active_book", default=None)
+
+
+@contextmanager
+def share_workbook(*, enabled: bool = True, initializing: bool = False) -> Iterator[None]:
+    """Share the native archive and string table for one operation on a path."""
+    # A convenience function already owns the enclosing read. Standalone
+    # construction shares only listing and validation, then releases the file.
+    if initializing and enabled and _active_book.get() is not None:
+        yield
+        return
+    with ExitStack() as resources:
+        token = _active_book.set(_BookRead(resources) if enabled else None)
+        try:
+            yield
+        finally:
+            _active_book.reset(token)
+
+
+@contextmanager
+def native_workbook(
+    source: SourceHandle, loader: Callable[..., CalamineWorkbook] | None = None
+) -> Iterator[CalamineWorkbook]:
+    """Bind reuse to a single handle, never to a filename or a caller's stream."""
+    book = _active_book.get()
+    path = source.path
+    if (
+        book is None
+        or (book.source is not None and book.source is not source)
+        or path is None
+        or path.suffix.lower() == ".xls"
+    ):
+        open_book = loader or CalamineWorkbook.from_object
+        with source.open_backend(ooxml=True) as backend, open_book(backend) as workbook:
+            yield workbook
+        return
+
+    stat = path.stat()
+    identity = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    if book.native is None or book.identity != identity:
+        book.release()
+        book.source = source
+        book.identity = identity
+        book.native = book.resources.enter_context(CalamineWorkbook.from_object(path))
+        book.single_sheet = len(book.native.sheet_names) == 1
+    yield book.native
+
+
+def release_single_sheet_book(source: SourceHandle) -> None:
+    """Drop the native string table when no other sheets can need it."""
+    book = _active_book.get()
+    if book is not None and book.source is source and book.single_sheet:
+        book.release()
 
 
 @dataclass
 class _SheetRead:
     source: SourceHandle
     name: str
+    tables: bool = False
+    native_tables: bool = True
+    date_styles: bool = False
     decoded: CalamineSheet | None = None
-    validated: bool = False
+    layout: StructureInfo | None = None
+    records: Iterator[list[Any]] | None = None
+    last_row: int = 0
 
 
 # The analyzer and registry have independent public entry points. Scope their
@@ -34,21 +108,35 @@ class _SheetRead:
 _active_read: ContextVar[_SheetRead | None] = ContextVar("_active_read", default=None)
 
 
-def mark_worksheet_validated(source: SourceHandle, sheet: str) -> None:
-    """A completed analysis or matching structure cache hit verified this sheet."""
+def active_worksheet(source: SourceHandle, sheet: str | None) -> _SheetRead | None:
     pending = _active_read.get()
     if pending is not None and pending.source is source and pending.name == sheet:
-        pending.validated = True
+        return pending
+    return None
+
+
+def mark_worksheet_validated(source: SourceHandle, sheet: str, layout: StructureInfo) -> None:
+    """A completed analysis or matching structure cache hit verified this sheet."""
+    if pending := active_worksheet(source, sheet):
+        pending.layout = layout
+        if pending.tables and (
+            layout.merged_ranges
+            or layout.hidden_rows
+            or layout.hidden_columns
+            or not pending.native_tables
+        ):
+            pending.decoded = None
 
 
 @contextmanager
-def share_worksheet(source: SourceHandle, name: str) -> Iterator[None]:
+def share_worksheet(source: SourceHandle, name: str, *, tables: bool = False) -> Iterator[None]:
     """Reuse one decoded native sheet from analysis until its first data read."""
-    pending = _SheetRead(source, name)
+    pending = _SheetRead(source, name, tables=tables)
     token = _active_read.set(pending)
     try:
         yield
     finally:
+        pending.records = None
         pending.decoded = None
         _active_read.reset(token)
 
@@ -58,27 +146,33 @@ def calamine_sheet(
     source: SourceHandle, sheet: str | None, *, analyzing: bool = False
 ) -> Iterator[CalamineSheet]:
     """Borrow a raw-value view while the underlying path or stream is still open."""
-    pending = _active_read.get()
-    if pending is not None and (pending.source is not source or pending.name != sheet):
-        pending = None
+    pending = active_worksheet(source, sheet)
+    decoded: CalamineSheet | None = None
     if not analyzing:
         # A separate raw preview may follow analyze_excel for the same
         # file. The path cache also checks the current file identity.
-        verified = pending is not None and pending.validated
+        verified = pending is not None and pending.layout is not None
         if not verified and source.path is not None and sheet:
             verified = get_structure_cache().get(source.path, sheet) is not None
         if not verified:
             validate_worksheet(source, sheet)
         if pending is not None and pending.decoded is not None:
             decoded, pending.decoded = pending.decoded, None
-            yield decoded
-            return
-    with (
-        source.open_backend(ooxml=True) as backend,
-        CalamineWorkbook.from_object(backend) as workbook,
-    ):
-        decoded = workbook.get_sheet_by_name(sheet) if sheet else workbook.get_sheet_by_index(0)
+    if decoded is None:
+        with native_workbook(source) as workbook:
+            decoded = workbook.get_sheet_by_name(sheet) if sheet else workbook.get_sheet_by_index(0)
+        # A decoded sheet owns its range. Release shared strings before building
+        # the DataFrame when there are no other sheets to read.
+        release_single_sheet_book(source)
+    try:
         yield decoded
+    except BaseException as exc:
+        # PyO3 exposes no importable exception class for a Rust panic. Native
+        # date conversion can overflow while iterating an already opened sheet.
+        # Retry through the XML reader and let process-control exceptions pass.
+        if (type(exc).__module__, type(exc).__name__) != ("pyo3_runtime", "PanicException"):
+            raise
+        raise ValueError("Native cell conversion failed") from exc
     if analyzing and pending is not None:
         # CalamineSheet owns the cell range and merges independently of the
         # file. The backend and stream borrow have already been released.

@@ -4,18 +4,21 @@
 # Imports
 # ============================================================================
 
-from collections.abc import Callable
+from collections.abc import Callable, Generator, Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 
+from messy_xlsx._worksheet import share_workbook
 from messy_xlsx.detection.format_detector import excel_content_type
 from messy_xlsx.detection.header_detector import detect_header_row, looks_like_pivot
 from messy_xlsx.exceptions import FormatError, StructureError
 from messy_xlsx.models import SheetConfig
 from messy_xlsx.parsing import CSVHandler, FormatHandler, ParseOptions, XLSHandler, XLSXHandler
+from messy_xlsx.parsing.parse_plan import ParsePlan, compile_parse_plan
 from messy_xlsx.utils import unique_column_names
 
 if TYPE_CHECKING:
@@ -39,6 +42,20 @@ class SheetInfo:
     def column_count(self) -> int:
         """Number of columns (descriptive alias for ``col_count``)."""
         return self.col_count
+
+
+@dataclass
+class SheetViews:
+    """Metadata and independent DataFrames for one sheet in an upload.
+
+    Skipped sheets have metadata only. The raw frame retains original labels
+    and blank rows. Both cleaned views follow the parser's normalization options.
+    """
+
+    info: SheetInfo
+    normalized: pd.DataFrame | None = None
+    numbers_off: pd.DataFrame | None = None
+    raw: pd.DataFrame | None = None
 
 
 @dataclass
@@ -177,7 +194,7 @@ class MultiSheetParser:
         from messy_xlsx.workbook import MessyWorkbook
 
         infos = []
-        with MessyWorkbook(self.file_path) as workbook:
+        with share_workbook(), MessyWorkbook(self.file_path) as workbook:
             for name in workbook.sheet_names:
                 # Listing metadata is best-effort. A data read must propagate
                 # the original error instead of returning a partial workbook.
@@ -199,16 +216,14 @@ class MultiSheetParser:
         from messy_xlsx.workbook import MessyWorkbook
 
         results = {}
-        with MessyWorkbook(self.file_path) as workbook:
-            selected = set(self.options.sheets or ())
-            for name in workbook.sheet_names:
-                if selected and name not in selected:
-                    continue
+        with (
+            share_workbook(enabled=self.options.sheet_filter is None),
+            MessyWorkbook(self.file_path) as workbook,
+        ):
+            for name in self._selected_names(workbook):
                 with workbook._share_worksheet(name, enabled=self.options.sheet_filter is None):
                     info = self._analyze_sheet(workbook, name)
-                    if info.skip_reason:
-                        continue
-                    if self.options.sheet_filter and not self.options.sheet_filter(info):
+                    if self._skip(info):
                         continue
 
                     df = self._parse_sheet(workbook, info)
@@ -216,6 +231,76 @@ class MultiSheetParser:
                         results[info.name] = df
 
         return results
+
+    def _selected_names(self, workbook: "MessyWorkbook") -> Iterator[str]:
+        selected = set(self.options.sheets or ())
+        return (name for name in workbook.sheet_names if not selected or name in selected)
+
+    def _skip(self, info: SheetInfo) -> bool:
+        return bool(
+            info.skip_reason or (self.options.sheet_filter and not self.options.sheet_filter(info))
+        )
+
+    @contextmanager
+    def open_views(self) -> Iterator[Iterator[SheetViews]]:
+        """Iterate over metadata, normalized, numbers-off and raw views together.
+
+        Use as a context manager so breaking out of the loop also closes the
+        archive. Selection follows parse_all(). Skipped sheets have no frames.
+        A parse failure propagates to the caller just as it does in parse_all().
+        """
+        from messy_xlsx.workbook import MessyWorkbook
+
+        with (
+            share_workbook(enabled=self.options.sheet_filter is None),
+            MessyWorkbook(self.file_path) as workbook,
+            closing(self._views(workbook)) as views,
+        ):
+            yield views
+
+    def _views(self, workbook: "MessyWorkbook") -> Generator[SheetViews]:
+        for name in self._selected_names(workbook):
+            with workbook._share_worksheet(name, enabled=self.options.sheet_filter is None):
+                info = self._analyze_sheet(workbook, name)
+                views = SheetViews(info) if self._skip(info) else self._sheet_views(workbook, info)
+            # Release analysis state before passing control back to user code.
+            yield views
+            del views
+
+    def _sheet_views(self, workbook: "MessyWorkbook", info: SheetInfo) -> SheetViews:
+        config = self._sheet_config(info)
+        numbers_off = replace(config, normalize_numbers=False)
+        if workbook.format_type in ("csv", "tsv"):
+            # CSV type inference happens at read time, before normalization.
+            frame = workbook.to_dataframe(info.name, config=config)
+            if frame.empty:
+                return SheetViews(info)
+            return SheetViews(
+                info,
+                frame,
+                workbook.to_dataframe(info.name, config=numbers_off),
+                self.read_raw_sheet(
+                    info.name, header_row=info.header_row, header_rows=info.header_rows
+                ),
+            )
+
+        plan = compile_parse_plan(config, None, workbook.format_type)
+        raw = workbook._read_frame(info.name, replace(plan, normalize=False))
+
+        def clean(projection: ParsePlan) -> pd.DataFrame:
+            # pandas 3 copy-on-write keeps all three public views independent.
+            frame = workbook._normalize_frame(raw.copy(deep=False), projection)
+            return workbook._finish_frame(frame, projection)
+
+        frame = clean(plan)
+        if frame.empty:
+            return SheetViews(info)
+        other = (
+            clean(compile_parse_plan(numbers_off, None, workbook.format_type))
+            if config.normalize_numbers
+            else frame.copy(deep=False)
+        )
+        return SheetViews(info, frame, other, raw)
 
     def parse_sheet(self, sheet_name: str) -> pd.DataFrame:
         """
@@ -229,7 +314,11 @@ class MultiSheetParser:
         """
         from messy_xlsx.workbook import MessyWorkbook
 
-        with MessyWorkbook(self.file_path) as workbook, workbook._share_worksheet(sheet_name):
+        with (
+            share_workbook(),
+            MessyWorkbook(self.file_path) as workbook,
+            workbook._share_worksheet(sheet_name),
+        ):
             info = self._analyze_sheet(workbook, sheet_name)
             return self._parse_sheet(workbook, info)
 
@@ -310,7 +399,10 @@ class MultiSheetParser:
 
     def _parse_sheet(self, workbook: "MessyWorkbook", info: SheetInfo) -> pd.DataFrame:
         """Parse and clean a single sheet."""
-        config = SheetConfig(
+        return workbook.to_dataframe(info.name, config=self._sheet_config(info))
+
+    def _sheet_config(self, info: SheetInfo) -> SheetConfig:
+        return SheetConfig(
             auto_detect=False,
             skip_rows=info.header_row,
             header_rows=info.header_rows,
@@ -325,7 +417,6 @@ class MultiSheetParser:
             decimal_separator=self.options.decimal_separator,
             thousands_separator=self.options.thousands_separator,
         )
-        return workbook.to_dataframe(info.name, config=config)
 
 
 # ============================================================================

@@ -4,6 +4,7 @@ from io import BytesIO
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import openpyxl
+import pandas as pd
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -17,6 +18,7 @@ from messy_xlsx import (
     formula_cache_counts,
     read_all_sheets,
     read_excel,
+    read_excel_tables,
 )
 
 pytestmark = pytest.mark.contract
@@ -93,6 +95,48 @@ def test_non_data_xml_defects_preserve_cells_visibility_and_input(
     }
     assert formula_cache_counts(path) == {"Sheet": (0, 0)}
     assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("state", ["visible", "hidden"])
+def test_duplicate_visibility_keeps_ranges_and_tables_readable(tmp_path, state):
+    path = tmp_path / "generated.xlsx"
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.append(["Key", "Units", "Other"])
+    for n in range(1, 7):
+        sheet.append([f"entry-{n}", n, 2 * n])
+    sheet.row_dimensions[3].hidden = True
+    book.save(path)
+    book.close()
+    config = {"auto_detect": False, "cell_range": "A1:B7"}
+    preview = read_excel(path, **config)
+    (table,) = read_excel_tables(path)
+    states = f'state="visible" state="{state}"'.encode()
+    _rewrite(path, {"xl/workbook.xml": [(b'state="visible"', states)]})
+    original = path.read_bytes()
+    with BytesIO(original) as stream:
+        stream.seek(6)
+        pd.testing.assert_frame_equal(read_excel(stream, **config), preview, check_exact=True)
+        (actual,) = read_excel_tables(stream)
+        pd.testing.assert_frame_equal(actual, table, check_exact=True)
+        assert stream.tell() == 6
+        assert stream.getvalue() == original
+    pd.testing.assert_frame_equal(read_excel(path, **config), preview, check_exact=True)
+    assert path.read_bytes() == original
+
+
+def test_conflicting_workbook_sheet_ids_are_not_guessed(tmp_path):
+    path = tmp_path / "ambiguous.xlsx"
+    book = openpyxl.Workbook()
+    book.active.append(["Key", "Units"])
+    book.active.append(["alpha", 9])
+    book.save(path)
+    book.close()
+    _rewrite(path, {"xl/workbook.xml": [(b'sheetId="1"', b'sheetId="1" sheetId="2"')]})
+    with pytest.raises((FormatError, StructureError)):
+        read_excel(path, auto_detect=False, cell_range="A1:B2")
+    with pytest.raises((FormatError, StructureError)):
+        read_excel_tables(path)
 
 
 def test_conflicting_cell_attributes_are_not_silently_repaired(tmp_path):

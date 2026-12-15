@@ -7,19 +7,32 @@
 import logging
 from collections.abc import Collection
 from contextlib import ExitStack, closing
-from datetime import date, datetime
+from dataclasses import replace
+from datetime import date, datetime, time, timedelta
 from itertools import compress, islice
+from math import isfinite
 from typing import Any
 
-import openpyxl
 import pandas as pd
 from openpyxl.utils import range_boundaries
+from openpyxl.utils.datetime import WINDOWS_EPOCH
 from openpyxl.xml.constants import MAX_COLUMN, MAX_ROW
 from python_calamine import CalamineError, CalamineSheet
 from python_calamine import load_workbook as load_calamine_workbook
 
+from messy_xlsx._excel_reader import load_workbook
 from messy_xlsx._source import SourceHandle
-from messy_xlsx._worksheet import calamine_sheet, hidden_dimensions, merged_ranges, worksheet_parser
+from messy_xlsx._window import native_table_mode, read_window
+from messy_xlsx._worksheet import (
+    _SheetRead,
+    active_worksheet,
+    calamine_sheet,
+    hidden_dimensions,
+    merged_ranges,
+    native_workbook,
+    release_single_sheet_book,
+    worksheet_parser,
+)
 from messy_xlsx.exceptions import FileError, FormatError
 from messy_xlsx.parsing.base_handler import (
     FileSource,
@@ -33,6 +46,7 @@ logger = logging.getLogger(__name__)
 # sheets pay the per-column cost of constructing a frame for every few rows.
 _BATCH_CELLS = 128 * 1024
 _MIN_BATCH_ROWS = 512
+_LAST_DATE_SERIAL = (datetime.max - WINDOWS_EPOCH).days
 
 # ============================================================================
 # Core
@@ -56,6 +70,10 @@ class XLSXHandler(FormatHandler):
         """Parse XLSX/XLSM file to DataFrame."""
         source = SourceHandle.coerce(file_source)
         try:
+            if options.data_only and options.cell_range and sheet:
+                selected = self._read_selection(source, sheet, options)
+                if selected is not None:
+                    return selected
             can_filter = not options.ignore_hidden or options._hidden_dimensions is not None
             if options.data_only and can_filter and not options.cell_range:
                 try:
@@ -69,6 +87,74 @@ class XLSXHandler(FormatHandler):
         finally:
             if source is not file_source:
                 source.close()
+
+    def _read_selection(
+        self, source: SourceHandle, sheet: str, options: ParseOptions
+    ) -> pd.DataFrame | None:
+        left, top, right, bottom = self._bounds(options.cell_range)
+        if right is None or bottom is None:
+            return None
+        bounds = left, top, right, bottom
+        pending = active_worksheet(source, sheet)
+        if pending is not None and pending.tables and pending.layout is not None:
+            if pending.decoded is None:
+                return None
+            if not pending.last_row:
+                mode = native_table_mode(source)
+                if mode is None:
+                    pending.decoded = None
+                    return None
+                pending.date_styles = mode == "dates"
+            try:
+                return self._read_table(pending, options, bounds)
+            except (CalamineError, ValueError, OverflowError):
+                # XML preserves both cell styles and exact integer values.
+                pending.records = pending.decoded = None
+                return None
+        if (right - left + 1) * (bottom - top + 1) > _BATCH_CELLS:
+            return None
+        release_single_sheet_book(source)
+        rows = read_window(source, sheet, bounds)
+        return self._to_frame(rows, options) if rows is not None else None
+
+    def _read_table(
+        self,
+        pending: _SheetRead,
+        options: ParseOptions,
+        bounds: tuple[int, int, int, int],
+    ) -> pd.DataFrame | None:
+        """Walk ordered tables once, preserving per-table dtype inference."""
+        left, top, right, bottom = bounds
+        ws = pending.decoded
+        if ws is None or top <= pending.last_row or ws.start is None or ws.end is None:
+            return None
+        if left <= ws.start[1] or right > ws.end[1] + 1 or bottom > ws.end[0] + 1:
+            return None
+        start, end = left - 1 - ws.start[1], right - ws.start[1]
+        full_width = start == 0 and end == ws.width
+        if pending.records is None and full_width and bottom == ws.end[0] + 1:
+            # A single tall table can use the same bounded batches as a sheet.
+            # Keep the existing iterator when the last of several tables ends
+            # at the bottom of the worksheet.
+            batch_rows = max(_MIN_BATCH_ROWS, _BATCH_CELLS // ws.width)
+            data_start = top - 1 + options.header_rows
+            data_end = bottom - options.skip_footer
+            if data_end - data_start > 2 * batch_rows:
+                return self._batched_frame(
+                    ws,
+                    replace(options, skip_rows=top - 1),
+                    batch_rows,
+                    data_start,
+                    data_end,
+                    check_dates=pending.date_styles,
+                )
+        if pending.records is None:
+            pending.records = ws.iter_rows()
+        records = islice(pending.records, top - 1 - pending.last_row, bottom - pending.last_row)
+        rows = list(records) if full_width else [row[start:end] for row in records]
+        pending.last_row = bottom
+        self._clean_cached_values(rows, options, check_dates=pending.date_styles)
+        return self._to_frame(rows, options, native=True)
 
     def _read_cached_frame(
         self,
@@ -117,13 +203,20 @@ class XLSXHandler(FormatHandler):
         return self._to_frame(rows, options, native=True)
 
     def _batched_frame(
-        self, ws: CalamineSheet, options: ParseOptions, batch_rows: int, start: int, end: int
+        self,
+        ws: CalamineSheet,
+        options: ParseOptions,
+        batch_rows: int,
+        start: int,
+        end: int,
+        *,
+        check_dates: bool = False,
     ) -> pd.DataFrame:
         """Convert an ordinary rectangle without holding a second Python grid."""
         records = ws.iter_rows()
         header = list(islice(records, options.skip_rows, start))
         if header:
-            self._clean_cached_values(header, options)
+            self._clean_cached_values(header, options, check_dates=check_dates)
             _, columns = self._generate_column_names(
                 pd.DataFrame(header, dtype=object), options.header_rows
             )
@@ -134,7 +227,7 @@ class XLSXHandler(FormatHandler):
         changed: set[int] = set()
         for offset in range(start, end, batch_rows):
             rows = list(islice(records, min(batch_rows, end - offset)))
-            self._clean_cached_values(rows, options, offset)
+            self._clean_cached_values(rows, options, offset, check_dates=check_dates)
             part = pd.DataFrame(rows)
             del rows
             if not frames:
@@ -198,7 +291,9 @@ class XLSXHandler(FormatHandler):
         return rows
 
     @staticmethod
-    def _clean_cached_values(rows: list[list[Any]], options: ParseOptions, offset: int = 0) -> None:
+    def _clean_cached_values(
+        rows: list[list[Any]], options: ParseOptions, offset: int = 0, *, check_dates: bool = False
+    ) -> None:
         """Unwrap calamine's empty strings, dates and numeric doubles in one pass."""
         # Calamine already emits an empty value for typed Excel errors.
         # A literal text cell containing an error code is still text.
@@ -209,11 +304,25 @@ class XLSXHandler(FormatHandler):
                 if isinstance(value, str):
                     if not value or (idx >= data_start and value in na_values):
                         row[col] = None
+                elif check_dates and (
+                    isinstance(value, (datetime, time, timedelta))
+                    or (isinstance(value, (float, int)) and value > _LAST_DATE_SERIAL)
+                ):
+                    # Calamine rounds fractional serials before returning them.
+                    # Even midnight can be a rounded timestamp from the prior
+                    # day. Exact whole days arrive as date and stay native.
+                    # A negative date can appear as a time, and an overflowing
+                    # date as a plain number. XML retains the styled serial.
+                    raise ValueError("Ambiguous Excel date serial")
                 elif isinstance(value, float) and value.is_integer():
                     if abs(value) >= 2**53:
                         # A numeric XML integer may have lost precision in f64.
                         raise ValueError("Integer outside exact binary64 range")
                     row[col] = int(value)
+                elif options.cell_range and isinstance(value, float) and not isfinite(value):
+                    # Let the XML reader distinguish a malformed literal
+                    # such as NaN from an overflowing scientific number.
+                    raise ValueError("Non-finite table value")
                 elif isinstance(value, date) and not isinstance(value, datetime):
                     row[col] = datetime.combine(value, datetime.min.time())
 
@@ -229,11 +338,8 @@ class XLSXHandler(FormatHandler):
         with ExitStack() as stack:
             try:
                 backend_source = stack.enter_context(source.open_backend(ooxml=True))
-                wb = openpyxl.load_workbook(
-                    backend_source,
-                    read_only=True,
-                    data_only=options.data_only,
-                    keep_links=False,
+                wb = load_workbook(
+                    backend_source, read_only=True, data_only=options.data_only, keep_links=False
                 )
             except PermissionError as e:
                 raise FileError(
@@ -477,10 +583,7 @@ class XLSXHandler(FormatHandler):
         try:
             file_desc = source.description
             try:
-                with (
-                    source.open_backend(ooxml=True) as backend,
-                    load_calamine_workbook(backend) as workbook,
-                ):
+                with native_workbook(source, load_calamine_workbook) as workbook:
                     return list(workbook.sheet_names)
             except OSError:
                 if source.is_stream:
@@ -492,7 +595,7 @@ class XLSXHandler(FormatHandler):
             try:
                 with (
                     source.open_backend(ooxml=True) as backend_source,
-                    closing(openpyxl.load_workbook(backend_source, read_only=True)) as wb,
+                    closing(load_workbook(backend_source, read_only=True)) as wb,
                 ):
                     return list(wb.sheetnames)
             except PermissionError as e:
@@ -511,7 +614,7 @@ class XLSXHandler(FormatHandler):
         """Validate that file can be parsed."""
         source = SourceHandle.coerce(file_source)
         try:
-            with source.open_backend(ooxml=True) as backend, load_calamine_workbook(backend):
+            with native_workbook(source, load_calamine_workbook):
                 return True, None
         except Exception as e:
             return False, str(e)

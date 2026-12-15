@@ -18,6 +18,13 @@
 
 ## Sheet and table access
 
+For XLSX files with a missing or unreadable `[Content_Types].xml`, the reader
+can recover workbook and shared-string references from the package links.
+Recovery requires a single workbook, distinct worksheet names and targets,
+and consistent links to styles and shared strings. Ambiguous links or missing
+required parts prevent recovery. The reader does not write a repaired copy
+or modify the input.
+
 `MessyWorkbook.get_sheet()` returns a `MessySheet`. Detected tables are exposed
 as `MessyTable` objects through `MessySheet.tables`. Each table uses its own
 detected header. Its `row_count` counts physical rows after that header,
@@ -95,6 +102,22 @@ Pivot detection considers headings, stacked measures and Excel pivot
 relationships. A pivot phrase in an ordinary detail cell alone does not
 exclude that sheet. To include summaries, pass `skip_pivots=False`.
 
+Use `MultiSheetParser.open_views()` to obtain several views in one operation.
+The context manager yields an iterator in workbook order. The `sheets` option
+limits the names considered. Filtered, skipped and empty results contain
+`info` and have `None` for the three frame fields. Errors on selected sheets
+propagate during iteration. Leaving the context releases the reader even
+when iteration stops early.
+
+- `normalized` follows the parser's bulk options.
+- `numbers_off` applies the same options with number normalization disabled.
+- `raw` follows `read_raw_sheet()` with the detected label offset and count.
+
+XLSX and XLSM share the initial data read. Delimited exports can require
+separate reads because inference happens while tokenizing the file.
+The views remain usable after closing the context. To bound memory usage,
+consume each sheet before moving on to the next one.
+
 ::: messy_xlsx.read_all_sheets
 
 ::: messy_xlsx.analyze_excel
@@ -132,6 +155,8 @@ A sheet selection avoids reading unrelated worksheet XML.
 ::: messy_xlsx.SheetError
 
 ::: messy_xlsx.SheetInfo
+
+::: messy_xlsx.SheetViews
 
 ## Enums
 

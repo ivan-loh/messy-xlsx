@@ -1,8 +1,50 @@
 # Parsing benchmarks
 
+## Comparing upload, range and table reads
+
+Run the following from the repository root with the development environment
+active. The generator writes synthetic records to a temporary directory.
+
+```bash
+work=$(mktemp -d)
+export PYTHONPATH="$PWD/src"
+python benchmarks/generate.py "$work/three.xlsx"
+python benchmarks/generate.py "$work/blocks.xlsx" --layout tables
+python benchmarks/parse.py "$work/three.xlsx" --mode upload
+python benchmarks/parse.py "$work/three.xlsx" --mode views
+python benchmarks/parse.py "$work/blocks.xlsx" --mode tables
+python benchmarks/parse.py tests/samples/sales_transactions.xlsx --mode range --cell-range A1:I21
+python benchmarks/parse.py tests/samples/sales_transactions.xlsx --mode all
+```
+
+- `upload` makes the separate analysis, bulk, numbers-off and raw calls.
+  `views` uses `MultiSheetParser.open_views()` to obtain the same three
+  frames per sheet. Each benchmark keeps the normalized results and releases
+  both previews as it goes. Compare their normalized digests. The tests also
+  compare the other frames directly.
+- `range` requires `--cell-range` and uses `auto_detect=False`. The first
+  selected row supplies the labels. Simple rectangular previews validate
+  the XML through the end of the sheet and construct only selected cells.
+  Formula expressions, merges, hidden dimensions and large ranges can use
+  the original streaming reader.
+- `tables` calls `read_excel_tables()` and checks each frame in order.
+  Eligible tables share the decoded sheet and an ordered row iterator.
+  Workbooks that require XML-specific value or layout handling keep the
+  full reader. This includes timestamps and durations where the stored
+  fraction of a day determines rounding. Timing depends on the table count
+  and workbook layout.
+
+The JSON summary reports the median elapsed time, median peak RSS and largest
+individual peak RSS across fresh processes. Set `--max-seconds` to check the
+unrounded median time, and `--max-peak-mib` to check each worker. These optional
+budgets can be combined. Record a baseline on the target machine before
+choosing thresholds. Use the same files, Python interpreter and dependencies
+on both sides. A fresh worker starts with an empty structure cache, while
+the operating system may still cache file contents.
+
 ## Reference results for the 0.11.0 checkpoint
 
-These measurements cover commit `7fe9c2a`. Subsequent changes check the
+These measurements cover commit `f982b92`. Subsequent changes check the
 entire worksheet XML for conflicting attributes and convert large rectangular
 sheets in batches. Rerun the commands below to measure the current checkout.
 
@@ -50,12 +92,12 @@ python_bin="$work/venv/bin/python"
     openpyxl==3.1.5 python-calamine==0.10.0 fastexcel==0.21.0 defusedxml==0.7.1
 "$python_bin" benchmarks/generate.py "$work/three.xlsx"
 
-for tag in v0.9.0 v0.10.0 7fe9c2a
+for tag in v0.9.0 v0.10.0 f982b92
 do
     mkdir "$work/$tag"
     git archive "$tag" src | tar -x -C "$work/$tag"
 done
-for source_dir in "$work/v0.9.0/src" "$work/v0.10.0/src" "$work/7fe9c2a/src" "$PWD/src"
+for source_dir in "$work/v0.9.0/src" "$work/v0.10.0/src" "$work/f982b92/src" "$PWD/src"
 do
     export PYTHONPATH="$source_dir"
     "$python_bin" benchmarks/parse.py tests/samples/job_operations.xlsx

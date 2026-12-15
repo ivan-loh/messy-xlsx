@@ -18,7 +18,14 @@ import pytest
 from pandas.testing import assert_frame_equal
 
 import messy_xlsx.workbook as workbook_module
-from messy_xlsx import FormatInfo, MessyWorkbook, SheetConfig, read_excel
+from messy_xlsx import (
+    FormatInfo,
+    FormulaConfig,
+    FormulaEvaluationMode,
+    MessyWorkbook,
+    SheetConfig,
+    read_excel,
+)
 from messy_xlsx._source import SourceHandle
 from messy_xlsx.detection import FormatDetector, StructureAnalyzer
 from messy_xlsx.exceptions import FormatError
@@ -613,7 +620,10 @@ def test_structure_analysis_preserves_consumer_error_when_restoration_fails(
     source.fail_restoration = True
 
     analyzer = StructureAnalyzer()
-    monkeypatch.setattr(openpyxl, "load_workbook", lambda *_args, **_kwargs: AnalysisWorkbook())
+    monkeypatch.setattr(
+        "messy_xlsx.detection.structure_analyzer.load_workbook",
+        lambda *_args, **_kwargs: AnalysisWorkbook(),
+    )
 
     def fail_analysis(_worksheet: object) -> dict[str, int]:
         raise RuntimeError("analysis failed")
@@ -938,13 +948,24 @@ def test_builtin_registry_reuses_one_handle_and_one_memoized_byte_read() -> None
     assert source.closed is False
 
 
-def test_persistent_cell_views_use_owned_streams_and_restore_caller_position() -> None:
-    source = io.BytesIO(_xlsx_content())
+def test_persistent_cell_views_use_owned_streams_and_restore_caller_position(
+    tmp_path, set_formula_cache
+) -> None:
+    path = tmp_path / "formula.xlsx"
+    book = openpyxl.Workbook()
+    book.active.title = "Data"
+    book.active.append(["Name", "Value"])
+    book.active.append(["Alpha", "=1+1"])
+    book.save(path)
+    book.close()
+    set_formula_cache(path, "B2", "1+1", 2)
+    source = io.BytesIO(path.read_bytes())
     source.seek(3)
 
-    with MessyWorkbook(source, filename="source.xlsx") as workbook:
+    config = FormulaConfig(mode=FormulaEvaluationMode.CACHED_ONLY)
+    with MessyWorkbook(source, filename="source.xlsx", formula_config=config) as workbook:
         assert workbook.get_cell("Data", 2, 1).value == "Alpha"
-        assert workbook._get_cached_cell_value("Data", 2, 2) == 1
+        assert workbook.get_cell("Data", 2, 2).value == 2
         primary_source = workbook._wb_source
         cached_source = workbook._cached_wb_source
 
