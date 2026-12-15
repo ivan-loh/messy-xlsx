@@ -25,6 +25,8 @@ from messy_xlsx.exceptions import FormatError
 from messy_xlsx.parsing import CSVHandler, HandlerRegistry, ParseOptions
 from messy_xlsx.parsing.base_handler import FormatHandler
 
+pytestmark = pytest.mark.contract
+
 SourceFormat = Literal["xlsx", "xls", "csv"]
 ByteLikeKind = Literal["bytearray", "memoryview"]
 

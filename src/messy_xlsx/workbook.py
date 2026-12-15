@@ -7,7 +7,8 @@
 import logging
 import re
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from functools import cached_property
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -15,19 +16,24 @@ import openpyxl
 import pandas as pd
 
 from messy_xlsx._source import BackendSource, SourceHandle, describe_source
+from messy_xlsx._worksheet import share_worksheet
 from messy_xlsx.cache import get_structure_cache
+from messy_xlsx.detection.format_detector import is_delimited_table
 from messy_xlsx.detection.structure_analyzer import StructureAnalyzer
 from messy_xlsx.exceptions import FileError, FormatError
 from messy_xlsx.formulas.config import FormulaConfig, FormulaEvaluationMode
 from messy_xlsx.formulas.engine import FormulaEngine
-from messy_xlsx.models import CellValue, SheetConfig, SheetError, StructureInfo
+from messy_xlsx.models import EXCEL_ERRORS, CellValue, SheetConfig, SheetError, StructureInfo
 from messy_xlsx.normalization.pipeline import NormalizationPipeline
 from messy_xlsx.parsing.handler_registry import HandlerRegistry
 from messy_xlsx.parsing.parse_plan import (
+    ParsePlan,
     compile_parse_plan,
     requires_structure_analysis,
+    resolve_empty_selection,
 )
 from messy_xlsx.sheet import MessySheet
+from messy_xlsx.utils import unique_column_names
 
 # ============================================================================
 # Core
@@ -61,7 +67,6 @@ class MessyWorkbook:
 
         self._registry = registry if registry is not None else HandlerRegistry()
         self._analyzer = StructureAnalyzer(get_structure_cache())
-        self._formula_engine = FormulaEngine(self._formula_config)
 
         try:
             self._source_handle = SourceHandle(file_path_or_buffer, filename=filename)
@@ -79,7 +84,7 @@ class MessyWorkbook:
         self._cached_wb_source: BinaryIO | None = None
 
         try:
-            self._initialize_source()
+            self._initialize_source(default_registry=registry is None)
         except BaseException:
             self.close()
             raise
@@ -94,7 +99,7 @@ class MessyWorkbook:
         with self._source_handle.open_legacy() as source:
             yield source
 
-    def _initialize_source(self) -> None:
+    def _initialize_source(self, *, default_registry: bool) -> None:
         """Detect, inspect, and validate the source without taking ownership."""
 
         if self._source_handle.path is not None and not self._source_handle.path.exists():
@@ -130,12 +135,24 @@ class MessyWorkbook:
         if self._source_handle.path is not None:
             file_ext = self._source_handle.path.suffix.lower()
             excel_extensions = {".xlsx", ".xlsm", ".xltx", ".xltm", ".xls"}
-            if file_ext in excel_extensions and self._format_info.format_type not in (
-                "xlsx",
-                "xlsm",
-                "xls",
-                "xltx",
-                "xltm",
+            # Some exporters give delimited tables an Excel suffix. Only
+            # override it with repeated structural evidence, never plain prose.
+            text_table = (
+                self._format_info.format_type in ("csv", "tsv")
+                and file_ext in excel_extensions
+                and is_delimited_table(self._source_handle.path)
+            )
+            if (
+                file_ext in excel_extensions
+                and not text_table
+                and self._format_info.format_type
+                not in (
+                    "xlsx",
+                    "xlsm",
+                    "xls",
+                    "xltx",
+                    "xltm",
+                )
             ):
                 raise FormatError(
                     f"File extension {file_ext} suggests Excel format, but content is {self._format_info.format_type}",
@@ -145,9 +162,13 @@ class MessyWorkbook:
 
         # Get sheet names and validate file is readable
         with self._registry_source() as source:
-            self._sheet_names = self._registry.get_sheet_names(
-                source,
-            )
+            if default_registry:
+                self._sheet_names = self._registry.get_sheet_names(
+                    source, format_type=self._format_info.format_type
+                )
+            else:
+                # Preserve the one-argument protocol for custom registries.
+                self._sheet_names = self._registry.get_sheet_names(source)
 
         # Validate that the file is actually readable (not just format-detected)
         # This catches corrupted files that pass format detection but can't be opened
@@ -286,15 +307,26 @@ class MessyWorkbook:
         if is_formula and self._formula_config.mode != FormulaEvaluationMode.DISABLED:
             cached_value = self._get_cached_cell_value(sheet, row, col)
             resolved_value = cached_value
-            self._ensure_formula_engine()
-            try:
-                resolved_value = self._formula_engine.evaluate(sheet, row, col, cached_value)
-            except (ValueError, TypeError, KeyError) as e:
-                logger.debug(
-                    "Formula evaluation failed for cell (%s, %d, %d): %s", sheet, row, col, e
-                )
+            mode = self._formula_config.mode
+            if mode == FormulaEvaluationMode.ALWAYS_EVALUATE or (
+                mode == FormulaEvaluationMode.CACHED_WITH_FALLBACK and cached_value is None
+            ):
+                self._ensure_formula_engine()
+                try:
+                    resolved_value = self._formula_engine.evaluate(sheet, row, col, cached_value)
+                except (ValueError, TypeError, KeyError) as e:
+                    logger.debug(
+                        "Formula evaluation failed for cell (%s, %d, %d): %s", sheet, row, col, e
+                    )
 
-        data_type = self._get_data_type(resolved_value)
+        # Identical strings can be typed errors or literal text. Preserve
+        # that distinction even for strings such as "#N/A".
+        if cell.data_type == "e":
+            data_type = "error"
+        elif cell.data_type == "s" and isinstance(resolved_value, str):
+            data_type = "text"
+        else:
+            data_type = self._get_data_type(resolved_value)
 
         is_merged = self._is_cell_merged(ws, row, col)
 
@@ -326,36 +358,21 @@ class MessyWorkbook:
         config = config or self._sheet_config
         format_type = self.format_type
 
-        structure = None
-        if requires_structure_analysis(config, format_type):
-            structure = self._analyze_structure(sheet, config)
-        plan = compile_parse_plan(config, structure, format_type)
+        analyze = requires_structure_analysis(config, format_type)
+        reuse = analyze and config.evaluate_formulas and not config.cell_range
+        with self._share_worksheet(sheet, enabled=reuse):
+            structure = self._analyze_structure(sheet, config) if analyze else None
+            plan = compile_parse_plan(config, structure, format_type)
+            plan, recovery = resolve_empty_selection(config, structure, plan)
+            df = self._read_frame(sheet, plan)
 
-        with self._registry_source() as source:
-            df = self._registry.parse(
-                source,
-                sheet=sheet,
-                options=plan.to_parse_options(),
-                format_type=format_type,
-            )
-
-        if plan.normalize:
-            pipeline = NormalizationPipeline(
-                decimal_separator=plan.decimal_separator,
-                thousands_separator=plan.thousands_separator,
-                use_extended_missing_list=plan.use_extended_missing_list,
-                preserve_types=plan.preserve_types,
-            )
-
-            df = pipeline.normalize(
-                df,
-                semantic_hints=dict(plan.type_hints),
-                skip_steps=list(plan.skip_normalization_steps),
-            )
+        # Check before caller filters can intentionally empty the frame.
+        if df.empty and recovery is not None:
+            df = self._read_frame(sheet, recovery)
 
         # Sanitize column names if requested
         if plan.sanitize_column_names:
-            df = self._sanitize_columns(df)
+            df.columns = unique_column_names(df.columns)
 
         # Apply user renames (user overrides take precedence)
         if plan.column_renames:
@@ -387,6 +404,36 @@ class MessyWorkbook:
 
         return df
 
+    def _read_frame(self, sheet: str, plan: ParsePlan) -> pd.DataFrame:
+        """Read and normalize one selection without applying caller filters."""
+        with self._registry_source() as source:
+            df = self._registry.parse(
+                source,
+                sheet=sheet,
+                options=plan.to_parse_options(),
+                format_type=self.format_type,
+            )
+
+        if plan.normalize:
+            pipeline = NormalizationPipeline(
+                decimal_separator=plan.decimal_separator,
+                thousands_separator=plan.thousands_separator,
+                use_extended_missing_list=plan.use_extended_missing_list,
+                preserve_types=plan.preserve_types,
+            )
+
+            df = pipeline.normalize(
+                df,
+                semantic_hints=dict(plan.type_hints),
+                skip_steps=list(plan.skip_normalization_steps),
+            )
+        return df
+
+    def _share_worksheet(self, sheet: str, *, enabled: bool = True) -> AbstractContextManager[None]:
+        if enabled and self.format_type in ("xlsx", "xlsm"):
+            return share_worksheet(self._source_handle, sheet)
+        return nullcontext()
+
     def _analyze_structure(self, sheet: str, config: SheetConfig | None = None) -> StructureInfo:
         """Analyze sheet structure."""
         header_patterns = config.header_patterns if config else None
@@ -396,27 +443,10 @@ class MessyWorkbook:
             header_patterns=header_patterns,
         )
 
-    def _sanitize_columns(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Sanitize column names for BigQuery compatibility."""
-        from .utils import sanitize_column_name
-
-        new_columns = []
-        seen: dict[str, int] = {}
-
-        for col in df.columns:
-            clean = sanitize_column_name(col)
-
-            # Handle duplicates by appending counter
-            if clean in seen:
-                seen[clean] += 1
-                clean = f"{clean}_{seen[clean]}"
-            else:
-                seen[clean] = 0
-
-            new_columns.append(clean)
-
-        df.columns = new_columns
-        return df
+    @cached_property
+    def _formula_engine(self) -> FormulaEngine:
+        """Load optional formula dependencies only for evaluation."""
+        return FormulaEngine(self._formula_config)
 
     def _ensure_formula_engine(self) -> None:
         """Lazily load formula engine on first get_cell() call."""
@@ -491,7 +521,7 @@ class MessyWorkbook:
         if isinstance(value, (int, float)):
             return "number"
         if isinstance(value, str):
-            if value.startswith("#") and value.endswith("!"):
+            if value in EXCEL_ERRORS:
                 return "error"
             return "text"
         if hasattr(value, "date"):
@@ -516,11 +546,10 @@ class MessyWorkbook:
         try:
             if row in ws.row_dimensions and ws.row_dimensions[row].hidden:
                 return True
-            from openpyxl.utils import get_column_letter
-
-            col_letter = get_column_letter(col)
-            if col_letter in ws.column_dimensions and ws.column_dimensions[col_letter].hidden:
-                return True
+            # A grouped column range has one dimension, keyed by its first column.
+            for dimension in ws.column_dimensions.values():
+                if dimension.hidden and dimension.min <= col <= dimension.max:
+                    return True
         except (AttributeError, TypeError):
             pass
         return False

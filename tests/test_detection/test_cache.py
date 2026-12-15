@@ -1,7 +1,6 @@
 """Tests for LRUCache and StructureCache."""
 
-import time
-from pathlib import Path
+import os
 
 import openpyxl
 
@@ -148,9 +147,7 @@ class TestStructureCache:
 
         info = _make_structure_info()
         cache.put(file_path, "Sheet1", info)
-        result = cache.get(file_path, "Sheet1")
-        assert result is not None
-        assert result.data_end_row == 10
+        assert cache.get(file_path, "Sheet1") == info
 
     def test_get_returns_none_for_missing(self, temp_dir):
         """Get should return None if key is not cached."""
@@ -175,15 +172,9 @@ class TestStructureCache:
         info = _make_structure_info()
         cache.put(file_path, "Sheet1", info)
 
-        # Modify the file (change mtime)
-        time.sleep(0.05)
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.append(["new data"])
-        wb.save(file_path)
-        wb.close()
-
-        # Should miss because mtime changed
+        assert cache.get(file_path, "Sheet1") == info
+        stat = file_path.stat()
+        os.utime(file_path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
         assert cache.get(file_path, "Sheet1") is None
 
     def test_different_sheets_cached_separately(self, temp_dir):
@@ -200,10 +191,8 @@ class TestStructureCache:
         cache.put(file_path, "Sheet1", info1)
         cache.put(file_path, "Sheet2", info2)
 
-        r1 = cache.get(file_path, "Sheet1")
-        r2 = cache.get(file_path, "Sheet2")
-        assert r1 is not None and r1.data_end_row == 10
-        assert r2 is not None and r2.data_end_row == 20
+        assert cache.get(file_path, "Sheet1") == info1
+        assert cache.get(file_path, "Sheet2") == info2
 
     def test_analysis_variants_cached_separately(self, temp_dir):
         """Configuration-dependent analysis must not reuse another result."""
@@ -238,16 +227,16 @@ class TestStructureCache:
         assert cache.get(file_path, "Sheet1") is None
         assert cache.get(file_path, "Sheet2") is None
 
-    def test_get_nonexistent_file_returns_none(self):
+    def test_get_nonexistent_file_returns_none(self, tmp_path):
         """Get on a file that doesn't exist should return None."""
         cache = StructureCache(maxsize=10)
-        result = cache.get(Path("/nonexistent/file.xlsx"), "Sheet1")
+        result = cache.get(tmp_path / "absent.xlsx", "Sheet1")
         assert result is None
 
-    def test_put_nonexistent_file_is_noop(self):
+    def test_put_nonexistent_file_is_noop(self, tmp_path):
         """Put on a file that doesn't exist should silently do nothing."""
         cache = StructureCache(maxsize=10)
-        cache.put(Path("/nonexistent/file.xlsx"), "Sheet1", _make_structure_info())
+        cache.put(tmp_path / "absent.xlsx", "Sheet1", _make_structure_info())
         assert len(cache) == 0
 
     def test_len(self, temp_dir):
@@ -273,3 +262,35 @@ class TestStructureCache:
         cache.put(file_path, "Sheet1", _make_structure_info())
         cache.clear()
         assert len(cache) == 0
+
+
+def test_empty_cache_is_respected_and_can_be_disabled(sample_xlsx):
+    from messy_xlsx.detection import StructureAnalyzer
+
+    cache = StructureCache(maxsize=0)
+    analyzer = StructureAnalyzer(cache)
+    assert analyzer.cache is cache
+    analyzer.analyze(sample_xlsx, "Data")
+    assert len(cache) == 0
+
+
+def test_cached_results_are_isolated_from_caller_mutation(sample_xlsx):
+    cache = StructureCache()
+    info = _make_structure_info(table_ranges=[{"end_row": 10}])
+    cache.put(sample_xlsx, "Data", info)
+    info.table_ranges[0]["end_row"] = 3
+    result = cache.get(sample_xlsx, "Data")
+    assert result.table_ranges == [{"end_row": 10}]
+    result.table_ranges.clear()
+    assert cache.get(sample_xlsx, "Data").table_ranges == [{"end_row": 10}]
+
+
+def test_file_replacement_with_preserved_timestamp_invalidates_cache(sample_xlsx):
+    import shutil
+
+    cache = StructureCache()
+    cache.put(sample_xlsx, "Data", _make_structure_info())
+    replacement = sample_xlsx.with_suffix(".new")
+    shutil.copy2(sample_xlsx, replacement)
+    replacement.replace(sample_xlsx)
+    assert cache.get(sample_xlsx, "Data") is None

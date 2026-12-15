@@ -5,11 +5,19 @@
 # ============================================================================
 
 import re
+from collections.abc import Iterable
 from typing import Any
 
 # ============================================================================
 # Cell Reference Functions
 # ============================================================================
+
+
+def _sheet_name(part: str) -> str:
+    """Undo Excel's quoting without stripping actual apostrophes from names."""
+    if len(part) >= 2 and part.startswith("'") and part.endswith("'"):
+        return part[1:-1].replace("''", "'")
+    return part.strip('"[]')
 
 
 def cell_ref_to_coords(ref: str) -> tuple[str | None, int, int]:
@@ -18,7 +26,7 @@ def cell_ref_to_coords(ref: str) -> tuple[str | None, int, int]:
 
     if "!" in ref:
         sheet_part, cell_part = ref.rsplit("!", 1)
-        sheet = sheet_part.strip("'\"[]")
+        sheet = _sheet_name(sheet_part)
     else:
         cell_part = ref
 
@@ -42,7 +50,7 @@ def coords_to_cell_ref(row: int, col: int, sheet: str | None = None) -> str:
 
     if sheet:
         if re.search(r"[\s!']", sheet):
-            sheet = f"'{sheet}'"
+            sheet = "'" + sheet.replace("'", "''") + "'"
         return f"{sheet}!{cell_ref}"
 
     return cell_ref
@@ -54,7 +62,7 @@ def parse_range(range_str: str) -> tuple[str | None, int, int, int, int]:
 
     if "!" in range_str:
         sheet_part, range_part = range_str.rsplit("!", 1)
-        sheet = sheet_part.strip("'\"[]")
+        sheet = _sheet_name(sheet_part)
     else:
         range_part = range_str
 
@@ -238,13 +246,11 @@ def sanitize_column_name(name: Any, max_length: int = 300) -> str:
     Returns:
         A sanitized, lowercase column name safe for BigQuery
     """
-    if name is None:
-        return "unnamed"
-
-    name_str = str(name).strip()
-
+    if max_length < 1:
+        raise ValueError("max_length must be positive")
+    name_str = "" if name is None else str(name).strip()
     if not name_str or name_str.lower() == "nan":
-        return "unnamed"
+        return "unnamed"[:max_length]
 
     # Convert camelCase/PascalCase to snake_case before lowercasing
     result = _camel_to_snake(name_str)
@@ -268,19 +274,32 @@ def sanitize_column_name(name: Any, max_length: int = 300) -> str:
     if result and result[0].isdigit():
         result = f"col_{result}"
 
-    # Handle empty result
-    if not result:
-        return "unnamed"
-
-    # Prefix reserved words to avoid needing backticks in queries
+    # Apply the limit to fallback labels too. A truncation can itself turn
+    # an ordinary name into a reserved word.
+    result = (result or "unnamed")[:max_length].rstrip("_")
     if result in BIGQUERY_RESERVED_WORDS:
-        result = f"col_{result}"
-
-    # Truncate if too long
-    if len(result) > max_length:
-        result = result[:max_length].rstrip("_")
-
+        result = f"col_{result}"[:max_length].rstrip("_")
     return result
+
+
+def unique_column_names(columns: Iterable[Any], *, preserve_labels: bool = False) -> list[str]:
+    """Make sanitized names unique, including collisions with generated suffixes.
+
+    With preserve_labels, keep the original spelling except where another
+    label has already claimed that name after sanitization.
+    """
+    labels = []
+    used: set[str] = set()
+    counters: dict[str, int] = {}
+    for label in columns:
+        base = clean = sanitize_column_name(label)
+        while clean in used:
+            counters[base] = counters.get(base, 0) + 1
+            suffix = f"_{counters[base]}"
+            clean = base[: 300 - len(suffix)].rstrip("_") + suffix
+        used.add(clean)
+        labels.append(str(label) if preserve_labels and base == clean else clean)
+    return labels
 
 
 def flatten(nested: Any) -> list[Any]:

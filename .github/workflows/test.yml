@@ -31,10 +31,10 @@ jobs:
           pip install -e ".[dev]"
 
       - name: Run ruff check
-        run: ruff check src/messy_xlsx/
+        run: ruff check src/messy_xlsx/ tests/ benchmarks/ test_auto_header.py
 
       - name: Run ruff format check
-        run: ruff format --check src/messy_xlsx/
+        run: ruff format --check src/messy_xlsx/ tests/ benchmarks/ test_auto_header.py
 
       - name: Run mypy
         run: mypy src/messy_xlsx/ --ignore-missing-imports
@@ -66,7 +66,7 @@ jobs:
 
       - name: Run tests
         run: |
-          pytest tests/ -v --tb=short --cov=messy_xlsx --cov-report=term-missing --cov-fail-under=75
+          python -m pytest tests/ --import-mode=importlib -v --tb=short --cov=messy_xlsx --cov-report=term-missing --cov-fail-under=75
 
       - name: Upload coverage reports
         if: matrix.python-version == '3.12' && matrix.os == 'ubuntu-latest'
@@ -149,30 +149,20 @@ jobs:
       - name: Check package with twine
         run: twine check dist/*
 
+      - name: Check release contents before uploading
+        run: python tests/test_release_artifacts.py dist
+
       - name: Smoke test wheel and source distribution
         run: |
           python -m venv /tmp/messy-xlsx-wheel-smoke
-          /tmp/messy-xlsx-wheel-smoke/bin/python -m pip install --find-links dist "messy-xlsx[all]"
-          /tmp/messy-xlsx-wheel-smoke/bin/python - <<'PY'
-          from importlib.metadata import version
-
-          from messy_xlsx import __version__, read_excel
-
-          assert __version__ == version("messy-xlsx")
-          assert not read_excel("tests/samples/budget_vs_actuals.xlsx").empty
-          PY
+          wheel=(dist/*.whl)
+          /tmp/messy-xlsx-wheel-smoke/bin/python -m pip install "${wheel[0]}[all]"
+          /tmp/messy-xlsx-wheel-smoke/bin/python tests/package_smoke.py
           /tmp/messy-xlsx-wheel-smoke/bin/python -m pip check
 
           python -m venv /tmp/messy-xlsx-sdist-smoke
           /tmp/messy-xlsx-sdist-smoke/bin/python -m pip install dist/*.tar.gz
-          /tmp/messy-xlsx-sdist-smoke/bin/python - <<'PY'
-          from importlib.metadata import version
-
-          from messy_xlsx import __version__, read_excel
-
-          assert __version__ == version("messy-xlsx")
-          assert not read_excel("tests/samples/budget_vs_actuals.xlsx").empty
-          PY
+          /tmp/messy-xlsx-sdist-smoke/bin/python tests/package_smoke.py
           /tmp/messy-xlsx-sdist-smoke/bin/python -m pip check
 
       - name: Upload build artifacts

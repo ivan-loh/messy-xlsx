@@ -7,6 +7,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-15
+
+### Added
+
+- Added `formula_cache_counts()` for per-sheet counts of physical rows with
+  saved or missing formula results. The scan never evaluates a formula.
+- Added `MultiSheetParser.read_raw_sheet()` for upload previews, with a zero-based
+  header position and the original column labels. Restored the 0.9
+  `MultiSheetParser._handler.parse()` call used by existing clients.
+- Added independent `normalize_dates` and `normalize_whitespace` switches to
+  `read_all_sheets()`. Both default to enabled, preserving 0.10 behavior.
+- Added `make test-contracts` for quick checks of public APIs, generated inputs,
+  and the upload preview and normalization calls used by existing clients.
+
+### Changed
+
+- Bulk reads now include one-column data sheets. Pass `min_cols=2` for
+  the previous threshold. Sheets with headers alone are marked as empty.
+- Accept consistent delimited exports with an Excel suffix.
+- Replaced `fastexcel` with `python-calamine>=0.10.0` for cached workbook values.
+  Excel booleans and floating-point cells can now retain their native values
+  where the previous reader returned text or rounded numbers.
+- Filtered sheet names before analysis, eliminated the second DataFrame used for
+  selection, and reused the decoded worksheet for the subsequent data read.
+  Analysis keeps bounded header and footer samples. Range reads, hidden-cell
+  filtering and formula expressions use a streaming reader.
+- Reduced full-column copies during normalization and deferred formula-engine
+  initialization until individual cell evaluation requires it.
+- Read CSV data from the original source in buffered chunks. Legacy XLS files now
+  use Calamine by default, with `xlrd` available as an optional fallback.
+
+### Fixed
+
+- Recovered readable cells from workbooks with damaged display metadata or
+  a broken package manifest. Preserved hidden dimensions on cached reads.
+- Kept inferred table boundaries stable across trailing styles and merges.
+  Recovered records from empty first sections and ambiguous final labels.
+- Preserved non-date text appearing late in a date-like column. Repeated table
+  headings and section titles that used to become null may now remain in the
+  output. Preserved large integer values and fixed locale inference across columns.
+- Protected duplicate header suffixes, stopped treating a total row alone as a
+  pivot table, and invalidated cached metadata after a workbook is replaced.
+- Preserved padded CSV identifiers when text hints are supplied or numeric
+  normalization is disabled. Improved detection of banners, quoted fields,
+  decimal commas, UTF-16 streams and Windows-1252 text.
+- Applied each table's own header and row offsets when a sheet has several
+  sections. Explicit reads retain header information on filtered sheets.
+- Fixed quoted worksheet references, hidden column groups, and raw reads of
+  literal text that looks like an Excel error code.
+- Kept exactly representable numbers numeric in mixed integer and float columns.
+  Improved accounting negatives, currency and date handling with locale overrides.
+- Applied custom column length limits to fallback labels and reserved words.
+  Nonpositive limits now raise `ValueError`.
+
 ## [0.10.0] - 2026-07-21
 
 ### Changed

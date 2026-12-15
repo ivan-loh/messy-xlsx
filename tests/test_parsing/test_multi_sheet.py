@@ -201,7 +201,7 @@ class TestSheetAnalysis:
 
         empty_sheet = next(i for i in infos if i.name == "Empty")
         assert empty_sheet.is_empty is True
-        assert empty_sheet.skip_reason is not None
+        assert empty_sheet.skip_reason == "Empty sheet"
 
     def test_analyze_detects_pivot_table(self, multi_sheet_xlsx):
         """Test that pivot tables are detected."""
@@ -232,13 +232,14 @@ class TestSheetAnalysis:
         """Test that analysis returns SheetInfo objects."""
         infos = analyze_excel(multi_sheet_xlsx)
 
-        assert len(infos) == 4
-        for info in infos:
-            assert isinstance(info, SheetInfo)
-            assert isinstance(info.name, str)
-            assert isinstance(info.row_count, int)
-            assert isinstance(info.col_count, int)
-            assert info.column_count == info.col_count
+        assert all(isinstance(info, SheetInfo) for info in infos)
+        assert [(i.name, i.row_count, i.col_count, i.header_row) for i in infos] == [
+            ("Sales", 4, 3, 0),
+            ("Empty", 0, 0, 0),
+            ("Report", 6, 3, 3),
+            ("Summary", 4, 2, 0),
+        ]
+        assert [i.column_count for i in infos] == [3, 0, 3, 2]
 
 
 class TestMetadataDetection:
@@ -290,21 +291,24 @@ class TestParsing:
         """Test that parse_all returns DataFrames."""
         sheets = read_all_sheets(multi_sheet_xlsx)
 
-        for _name, df in sheets.items():
-            assert isinstance(df, pd.DataFrame)
-            assert len(df) > 0
+        assert list(sheets) == ["Sales", "Report"]
+        assert all(isinstance(df, pd.DataFrame) for df in sheets.values())
+        assert sheets["Sales"].to_dict("list") == {
+            "product": ["Widget A", "Widget B", "Widget C"],
+            "price": [10.5, 20.0, 15.75],
+            "quantity": [100, 50, 75],
+        }
 
     def test_parse_respects_header_detection(self, multi_sheet_xlsx):
         """Test that parsing uses detected header row."""
         sheets = read_all_sheets(multi_sheet_xlsx)
 
         report = sheets["Report"]
-        # Should have correct column names from row 3 (sanitized to lowercase)
-        assert "name" in report.columns
-        assert "department" in report.columns
-        assert "salary" in report.columns
-        # Should not have metadata in data
-        assert not any("Printed" in str(v) for v in report["name"])
+        assert report.to_dict("list") == {
+            "name": ["Alice", "Bob"],
+            "department": ["Engineering", "Sales"],
+            "salary": [75000, 65000],
+        }
 
     def test_parse_specific_sheet(self, multi_sheet_xlsx):
         """Test parsing a specific sheet by name."""
@@ -312,9 +316,8 @@ class TestParsing:
         df = parser.parse_sheet("Sales")
 
         assert isinstance(df, pd.DataFrame)
-        assert len(df) == 3
-        # Column names are sanitized to lowercase by default
-        assert "product" in df.columns
+        assert list(df.columns) == ["product", "price", "quantity"]
+        assert df["product"].tolist() == ["Widget A", "Widget B", "Widget C"]
 
 
 class TestColumnCleaning:
@@ -325,7 +328,7 @@ class TestColumnCleaning:
         sheets = read_all_sheets(messy_columns_xlsx)
         df = sheets["Data"]
 
-        # Check all columns are alphanumeric + underscore
+        assert df.shape == (2, 4)
         for col in df.columns:
             assert col.replace("_", "").isalnum(), f"Column '{col}' has invalid chars"
 
@@ -334,20 +337,16 @@ class TestColumnCleaning:
         sheets = read_all_sheets(messy_columns_xlsx)
         df = sheets["Data"]
 
-        # P/O No. should become p_o_no (lowercase, no slashes/dots)
-        assert any("p" in col and "o" in col for col in df.columns)
-        # No slashes or dots in column names
-        for col in df.columns:
-            assert "/" not in col
-            assert "." not in col
+        assert list(df.columns) == ["po_no", "balance_qty", "ship_to", "etd_date"]
+        assert df["po_no"].tolist() == ["PO001", "PO002"]
 
     def test_handles_duplicate_columns(self, duplicate_columns_xlsx):
         """Test that duplicate column names are made unique."""
         sheets = read_all_sheets(duplicate_columns_xlsx)
         df = sheets["Data"]
 
-        # All column names should be unique
-        assert len(df.columns) == len(set(df.columns))
+        assert list(df.columns) == ["name", "value", "value_1", "name_1"]
+        assert list(df.itertuples(index=False, name=None)) == [("A", 1, 2, "X"), ("B", 3, 4, "Y")]
 
     def test_can_disable_column_cleaning(self, messy_columns_xlsx):
         """Test that column cleaning can be disabled."""
@@ -357,8 +356,7 @@ class TestColumnCleaning:
         )
         df = sheets["Data"]
 
-        # Original column names preserved
-        assert "P/O No." in df.columns
+        assert list(df.columns) == ["P/O No.", "Balance Qty.", "Ship To.", "ETD. Date"]
 
 
 class TestTypeConsistency:
@@ -369,18 +367,15 @@ class TestTypeConsistency:
         sheets = read_all_sheets(mixed_types_xlsx)
         df = sheets["Data"]
 
-        # Code column had mixed int/str, should all be strings now (column name is lowercase)
-        code_types = {type(v).__name__ for v in df["code"].dropna()}
-        assert len(code_types) == 1, f"Expected single type, got {code_types}"
+        assert df["code"].tolist() == ["A1", "42", "B3"]
 
     def test_pure_numeric_stays_numeric(self, multi_sheet_xlsx):
         """Test that pure numeric columns stay numeric."""
         sheets = read_all_sheets(multi_sheet_xlsx)
         df = sheets["Sales"]
 
-        # Price and Quantity should be numeric (column names are lowercase)
-        assert df["price"].dtype in ["float64", "int64"]
-        assert df["quantity"].dtype in ["float64", "int64"]
+        assert pd.api.types.is_float_dtype(df["price"])
+        assert pd.api.types.is_integer_dtype(df["quantity"])
 
     def test_can_disable_type_consistency(self, mixed_types_xlsx):
         """Test that type consistency can be disabled."""
@@ -390,30 +385,22 @@ class TestTypeConsistency:
         )
         df = sheets["Data"]
 
-        # Mixed types may still exist (column name is lowercase)
-        code_types = {type(v).__name__ for v in df["code"].dropna()}
-        # Could be mixed or not depending on pandas inference
-        assert len(code_types) >= 1
+        assert df["code"].tolist() == ["A1", 42, "B3"]
 
 
 class TestSmallSheets:
     """Test handling of very small sheets."""
 
-    def test_skips_single_cell_sheet(self, small_sheet_xlsx):
-        """Test that single-cell sheets are skipped."""
+    def test_only_the_small_sheet_with_data_survives(self, small_sheet_xlsx):
+        infos = analyze_excel(small_sheet_xlsx)
+        assert [(i.name, i.is_empty, i.skip_reason) for i in infos] == [
+            ("SingleCell", True, "Too small"),
+            ("SingleRow", True, "Too small"),
+            ("Valid", False, None),
+        ]
         sheets = read_all_sheets(small_sheet_xlsx)
-        assert "SingleCell" not in sheets
-
-    def test_skips_single_row_sheet(self, small_sheet_xlsx):
-        """Test that single-row sheets are skipped."""
-        sheets = read_all_sheets(small_sheet_xlsx)
-        assert "SingleRow" not in sheets
-
-    def test_keeps_valid_small_sheet(self, small_sheet_xlsx):
-        """Test that valid small sheets are kept."""
-        sheets = read_all_sheets(small_sheet_xlsx)
-        assert "Valid" in sheets
-        assert len(sheets["Valid"]) == 2
+        assert list(sheets) == ["Valid"]
+        assert list(sheets["Valid"].itertuples(index=False, name=None)) == [(1, 2), (3, 4)]
 
 
 # ============================================================================
@@ -431,8 +418,7 @@ class TestOptions:
             sheets=["Sales"],
         )
 
-        assert "Sales" in sheets
-        assert "Report" not in sheets
+        assert list(sheets) == ["Sales"]
 
     def test_include_pivots_option(self, multi_sheet_xlsx):
         """Test including pivot tables when skip_pivots=False."""
@@ -441,19 +427,19 @@ class TestOptions:
             skip_pivots=False,
         )
 
-        assert "Summary" in sheets
+        assert sheets["Summary"].to_dict("list") == {
+            "row_labels": ["North", "South", "Grand Total"],
+            "sum_of_sales": [50000, 45000, 95000],
+        }
 
-    def test_custom_min_rows(self, small_sheet_xlsx):
-        """Test custom minimum row threshold."""
-        # With min_rows=1, single row sheet should be included
-        sheets = read_all_sheets(
-            small_sheet_xlsx,
-            min_rows=1,
-        )
-
-        # SingleRow has 1 row of data (header becomes columns)
-        # It may still be excluded if it has no data rows after header
-        assert "Valid" in sheets
+    @pytest.mark.parametrize(
+        ("min_rows", "min_cols", "keep"), [(3, 2, True), (4, 2, False), (3, 3, False)]
+    )
+    def test_size_thresholds_include_boundaries(self, small_sheet_xlsx, min_rows, min_cols, keep):
+        sheets = read_all_sheets(small_sheet_xlsx, min_rows=min_rows, min_cols=min_cols)
+        assert list(sheets) == (["Valid"] if keep else [])
+        if keep:
+            assert sheets["Valid"].to_dict("list") == {"x": [1, 3], "y": [2, 4]}
 
     def test_custom_sheet_filter(self, multi_sheet_xlsx):
         """Test custom sheet filter function."""
@@ -466,8 +452,7 @@ class TestOptions:
             sheet_filter=only_sales,
         )
 
-        assert "Sales" in sheets
-        assert len(sheets) == 1
+        assert list(sheets) == ["Sales"]
 
 
 # ============================================================================
@@ -519,8 +504,7 @@ class TestEdgeCases:
 
         sheets = read_all_sheets(file_path)
         df = sheets["Data"]
-        # Column B should be dropped (all null)
-        assert "B" not in df.columns
+        assert df.to_dict("list") == {"a": [1, 3], "c": [2, 4]}
 
     def test_numeric_looking_headers(self, temp_dir):
         """Test that numeric-looking rows aren't mistaken for headers."""
@@ -529,16 +513,14 @@ class TestEdgeCases:
         ws = wb.active
         ws.title = "Data"
         ws.append(["Name", "Value"])
-        ws.append(["Item1", 100])
-        ws.append(["Item2", 200])
+        ws.append(["12345", 100])
+        ws.append(["67890", 200])
         wb.save(file_path)
         wb.close()
 
         sheets = read_all_sheets(file_path)
         df = sheets["Data"]
-        # Should correctly identify row 0 as headers (column names are lowercase)
-        assert "name" in df.columns
-        assert len(df) == 2
+        assert df.to_dict("list") == {"name": [12345, 67890], "value": [100, 200]}
 
 
 class TestParserClass:
@@ -548,6 +530,7 @@ class TestParserClass:
         """Test parser initialization."""
         parser = MultiSheetParser(multi_sheet_xlsx)
         assert parser.file_path == multi_sheet_xlsx
+        assert list(parser.parse_all()) == ["Sales", "Report"]
 
     def test_parser_with_options(self, multi_sheet_xlsx):
         """Test parser with custom options."""
@@ -558,19 +541,14 @@ class TestParserClass:
         parser = MultiSheetParser(multi_sheet_xlsx, options)
 
         sheets = parser.parse_all()
-        assert "Summary" in sheets  # Pivot included
+        assert list(sheets["Summary"].columns) == ["Row Labels", "Sum of Sales"]
 
     def test_parser_analyze_sheets(self, multi_sheet_xlsx):
         """Test analyze_sheets method."""
         parser = MultiSheetParser(multi_sheet_xlsx)
         infos = parser.analyze_sheets()
 
-        assert len(infos) == 4
-        names = [i.name for i in infos]
-        assert "Sales" in names
-        assert "Empty" in names
-        assert "Report" in names
-        assert "Summary" in names
+        assert [i.name for i in infos] == ["Sales", "Empty", "Report", "Summary"]
 
     def test_unsupported_file_type(self, temp_dir):
         """Test error on unsupported file type."""

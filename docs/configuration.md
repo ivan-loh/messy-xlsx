@@ -75,6 +75,10 @@ config = SheetConfig(
 )
 ```
 
+For worksheets with distant nonempty cells, a whole-sheet read can allocate a
+large rectangle even when most cells are blank. Use a bounded `cell_range` with
+`auto_detect=False` to keep the row and column buffers within the requested window.
+
 ### Structure and header detection
 
 | Parameter | Type | Default | Behavior |
@@ -84,7 +88,7 @@ config = SheetConfig(
 | `header_confidence_threshold` | `float` | `0.7` | Minimum accepted OOXML header confidence, inclusive from `0.0` through `1.0`. |
 | `header_fallback` | `HeaderFallback \| str` | `"first_row"` | Action when `"auto"` mode has no sufficiently confident OOXML header. |
 | `header_patterns` | `list[str] \| None` | `None` | Additional regular expressions used as evidence by OOXML header analysis. Matching is case-insensitive. |
-| `multi_row_headers` | `bool` | `False` | Compatibility field. It does not independently enable multi-row headers in v0.10.0; use `header_rows`, or allow detection to supply its detected header-row count. |
+| `multi_row_headers` | `bool` | `False` | Compatibility field. Use `header_rows` to set a row count, or let detection determine the count. |
 
 OOXML header modes behave as follows:
 
@@ -105,6 +109,20 @@ OOXML header modes behave as follows:
 CSV, TSV, and TXT files use their text metadata/header detector when
 `auto_detect=True`; the OOXML confidence, mode, fallback, and pattern options do
 not govern that detector. Legacy `.xls` parsing uses the configured row values.
+
+### Inferred boundaries and file recovery
+
+In a direct read, the first table ends at the detected row boundary even
+when formatting or a merge extends the worksheet below it. An empty result
+caused by an inferred boundary may trigger one more read before user filters
+run. `auto_detect=False` disables automatic section and footer selection.
+
+An Excel filename can contain a delimited text export. Automatic detection
+requires at least two records with the same width and more than one field.
+For OOXML, the reader can bypass an unreadable content-types manifest when
+workbook relationships and worksheet data are intact. It can recover some
+malformed view or print settings and repeated identical attributes. Conflicting
+cell metadata remains an error. Recovery leaves the input unchanged.
 
 ### Hidden and merged cells
 
@@ -136,14 +154,14 @@ single-cell access (`get_cell()`), not whole-DataFrame parsing.
 
 | Parameter | Type | Default | Behavior |
 |---|---|---:|---|
-| `normalize` | `bool` | `True` | Runs the normalization pipeline. In v0.10.0, setting this to `False` also bypasses `drop_regex` and `drop_conditions`; column sanitization and renaming still run. |
+| `normalize` | `bool` | `True` | Runs the normalization pipeline. Setting this to `False` also bypasses `drop_regex` and `drop_conditions`. Column sanitization and renaming still run. |
 | `normalize_whitespace` | `bool` | `True` | Strips and collapses whitespace in text cells. |
 | `normalize_numbers` | `bool` | `True` | Converts number-like text, including currency and accounting notation. |
 | `normalize_dates` | `bool` | `True` | Converts supported date text and likely Excel serial-date columns. |
 | `use_extended_missing_list` | `bool` | `False` | Also treats ambiguous markers such as `-`, `.`, and `?` as missing. Conservative markers such as `N/A`, `null`, and `missing` are always recognized. |
 | `preserve_types` | `bool` | `True` | Uses type-appropriate nulls (`None`, `NaN`, or `pd.NA`) during missing-value normalization. |
 | `ensure_type_consistency` | `bool` | `True` | Converts mixed object columns to a consistent string representation for Arrow/BigQuery compatibility. |
-| `type_hints` | `dict[str, str]` | `{}` | Overrides semantic inference by column. Common hints are `VARCHAR`, `DECIMAL`, and `TIMESTAMP`. |
+| `type_hints` | `dict[str, str]` | `{}` | Overrides semantic inference by original column name. For CSV and TSV files, use a text hint such as `{"Account ID": "VARCHAR"}` to preserve leading zeros before numeric inference. Other common hints are `DECIMAL` and `TIMESTAMP`. |
 | `decimal_separator` | `str \| None` | `None` | Explicit decimal separator. |
 | `thousands_separator` | `str \| None` | `None` | Explicit thousands separator. |
 | `locale` | `str \| None` | `None` | Locale convention such as `"de_DE"` used to derive separators when neither separator is explicit. Use `"auto"` to leave separator detection to the number normalizer. |
@@ -242,7 +260,7 @@ resolved `CellValue.value`.
 |---|---:|---|
 | `circular_strategy` | `CircularRefStrategy.ERROR` | `ERROR` raises `CircularReferenceError`; `RETURN_CACHED` uses a cached value or raises when none exists; `ITERATE` uses an evaluator-cached value, then a workbook-cached value, then `0`. |
 | `max_depth` | `1000` | Raises `FormulaError` when the library evaluation stack exceeds this depth. Must be at least `1`. |
-| `max_iterations` | `100` | Validated compatibility limit for iterative evaluation. The v0.10.0 engine does not run its own iterative recalculation loop. Must be at least `1`. |
+| `max_iterations` | `100` | Validated compatibility limit for iterative evaluation. The engine does not run its own iterative recalculation loop. Must be at least `1`. |
 
 ## Construction validation
 

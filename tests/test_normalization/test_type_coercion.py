@@ -14,7 +14,7 @@ class TestTypeCoercionNormalizer:
 
     def test_all_string_column_unchanged(self):
         """All-string object column should pass through unchanged."""
-        df = pd.DataFrame({"a": ["x", "y", "z"]})
+        df = pd.DataFrame({"a": ["x", "y", "z"]}, dtype=object)
         result = self.normalizer.normalize(df)
         assert list(result["a"]) == ["x", "y", "z"]
 
@@ -56,14 +56,13 @@ class TestTypeCoercionNormalizer:
         """All-NaN column should pass through unchanged."""
         df = pd.DataFrame({"a": pd.array([None, None, None], dtype=object)})
         result = self.normalizer.normalize(df)
-        assert result["a"].isna().all()
+        pd.testing.assert_frame_equal(result, df)
 
     def test_non_object_dtype_skipped(self):
         """Non-object dtype columns should not be touched."""
         df = pd.DataFrame({"a": [1, 2, 3], "b": [1.0, 2.0, 3.0]})
         result = self.normalizer.normalize(df)
-        assert result["a"].dtype in (np.int64, int)
-        assert result["b"].dtype in (np.float64, float)
+        pd.testing.assert_frame_equal(result, df)
 
     def test_single_value_column(self):
         """Single-value object column should pass through unchanged."""
@@ -104,8 +103,7 @@ class TestTypeCoercionNormalizer:
         df = pd.DataFrame({"a": pd.array(["x", float("nan"), "y"], dtype=object)})
         result = self.normalizer.normalize(df)
         # Only strings + nan => single type => no coercion
-        assert result["a"].iloc[0] == "x"
-        assert result["a"].iloc[2] == "y"
+        pd.testing.assert_frame_equal(result, df)
 
     def test_does_not_mutate_input(self):
         """Normalize should not modify the original DataFrame."""

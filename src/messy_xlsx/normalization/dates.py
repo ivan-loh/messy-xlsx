@@ -8,6 +8,9 @@ import re
 
 import pandas as pd
 
+from messy_xlsx.normalization._sample import non_null_sample, non_null_text
+from messy_xlsx.normalization.missing_values import DEFAULT_MISSING_VALUES
+
 # ============================================================================
 # Config
 # ============================================================================
@@ -15,6 +18,10 @@ import pandas as pd
 EXCEL_EPOCH = "1899-12-30"
 EXCEL_DATE_MIN = 1
 EXCEL_DATE_MAX = 60000
+DOTTED_DATE = re.compile(r"\d{1,2}\.\d{1,2}\.\d{4}")
+_YEAR = re.compile(r"\d{4}")
+_DATE_SEPARATOR = re.compile(r"[-./,]|\s.*\s", re.DOTALL)
+_NUMERIC_LIKE = re.compile(r"^[+-]?[\d,.\s]+%?$")
 
 # Pre-compile all patterns at module level for performance
 _DATE_COLUMN_PATTERNS = [
@@ -30,7 +37,8 @@ _DATE_COLUMN_PATTERNS = [
         r"(?i)expired?",
         r"(?i)due",
         r"(?i)start",
-        r"(?i)end",
+        # "spend", "pending" and "vendor" are not temporal labels.
+        r"(?i)(?:^|[^a-z])end(?:$|[^a-z])",
         r"(?i)period",
         r"(?i)day",
         r"(?i)month",
@@ -110,42 +118,57 @@ _COMMON_DATE_FORMATS = [
 class DateNormalizer:
     """Normalize dates with multiple format support."""
 
+    def __init__(self, missing_values: list[str] | None = None):
+        tokens = DEFAULT_MISSING_VALUES if missing_values is None else missing_values
+        self._missing = {"", *tokens}
+
     def normalize(
         self,
         df: pd.DataFrame,
         semantic_hints: dict[str, str] | None = None,
     ) -> pd.DataFrame:
         """Normalize dates in DataFrame."""
-        df = df.copy()
+        df = df.copy(deep=False)
         semantic_hints = semantic_hints or {}
 
-        for idx, col in enumerate(df.columns):
-            series = df.iloc[:, idx]
-            col_name = str(col)
-            # Skip if semantic hint says not a date
-            if col in semantic_hints:
-                hint = semantic_hints[col].upper()
-                if any(
-                    t in hint for t in ["DECIMAL", "NUMERIC", "INTEGER", "FLOAT", "VARCHAR", "TEXT"]
-                ):
-                    continue
-                # Explicitly marked as timestamp - always convert
-                if "TIMESTAMP" in hint or "DATE" in hint:
-                    if self._is_numeric_date_candidate(series):
-                        df.isetitem(idx, self._convert_excel_dates(series))
-                    elif self._looks_like_text_dates(series, col_name):
-                        df.isetitem(idx, self._convert_text_dates(series))
-                    continue
+        for idx, (col, dtype) in enumerate(df.dtypes.items()):
+            hint = semantic_hints.get(col, "").upper()
+            if any(
+                t in hint
+                for t in ("DECIMAL", "NUMERIC", "INTEGER", "FLOAT", "CHAR", "TEXT", "STRING")
+            ):
+                continue
 
-            # For numeric columns, only convert if column name suggests it's a date
-            if self._is_numeric_date_candidate(series):
-                if self._column_name_suggests_date(col_name):
-                    df.isetitem(idx, self._convert_excel_dates(series))
-            # For text columns, check column name for ambiguous cases
-            elif self._looks_like_text_dates(series, col_name):
-                df.isetitem(idx, self._convert_text_dates(series))
+            if pd.api.types.is_numeric_dtype(dtype):
+                # Check the cheap name/hint first. Most columns do not need a
+                # full pass checking every value for an Excel serial number.
+                if (
+                    "TIMESTAMP" in hint
+                    or "DATE" in hint
+                    or self._column_name_suggests_date(str(col))
+                ):
+                    series = df.iloc[:, idx]
+                    if self._is_numeric_date_candidate(series):
+                        converted = self._convert_excel_dates(series)
+                        if not self._loses_values(series, converted):
+                            df.isetitem(idx, converted)
+            elif pd.api.types.is_object_dtype(dtype) or isinstance(dtype, pd.StringDtype):
+                series = df.iloc[:, idx]
+                date_format = self._text_date_format(series, str(col))
+                if date_format:
+                    converted = self._convert_text_dates(series, date_format)
+                    if not self._loses_values(series, converted):
+                        df.isetitem(idx, converted)
 
         return df
+
+    def _loses_values(self, original: pd.Series, converted: pd.Series) -> bool:
+        """A matching sample cannot justify silently dropping later non-date values."""
+        invalid = converted.isna() & original.notna()
+        if not invalid.any():
+            return False
+        tokens = original[invalid].astype(str).str.strip()
+        return not tokens.isin(self._missing).all()
 
     def _column_name_suggests_date(self, col_name: str) -> bool:
         """Check if column name suggests it contains dates."""
@@ -159,7 +182,7 @@ class DateNormalizer:
 
     def _is_numeric_date_candidate(self, series: pd.Series) -> bool:
         """Check if column could be Excel serial dates (numeric check only)."""
-        if not pd.api.types.is_numeric_dtype(series):
+        if not pd.api.types.is_numeric_dtype(series) or pd.api.types.is_bool_dtype(series):
             return False
 
         sample = series.dropna()
@@ -173,56 +196,68 @@ class DateNormalizer:
 
     def _looks_like_text_dates(self, series: pd.Series, col_name: str = "") -> bool:
         """Check if column contains text dates."""
+        return self._text_date_format(series, col_name) is not None
+
+    def _text_date_format(self, series: pd.Series, col_name: str) -> str | None:
+        """Find the date format once for both detection and conversion."""
         # Accept both object dtype and StringDtype
         is_string_type = series.dtype == object or isinstance(series.dtype, pd.StringDtype)
         if not is_string_type:
-            return False
+            return None
 
-        sample = series.dropna().head(20)
-        if len(sample) == 0:
-            return False
-
-        # Reject columns where most values are purely numeric (int/float in object dtype)
-        # These are NOT dates — they're numbers that happen to be in an object column
-        numeric_count = sum(
-            1 for v in sample if isinstance(v, (int, float)) and not isinstance(v, bool)
-        )
-        if numeric_count > len(sample) * 0.5:
-            return False
-
-        str_sample = sample.astype(str)
+        if isinstance(series.dtype, pd.StringDtype):
+            str_sample = non_null_text(series, 20)
+        else:
+            sample = non_null_sample(series, 20)
+            # Already-numeric values in an object column are not text dates.
+            numeric_count = sum(
+                1 for v in sample if isinstance(v, (int, float)) and not isinstance(v, bool)
+            )
+            if numeric_count > len(sample) * 0.5:
+                return None
+            str_sample = sample.astype(str).tolist()
+        if not str_sample:
+            return None
 
         # Reject columns where most string values look purely numeric
         # (e.g., "1000", "2100", "850000.0") — pd.to_datetime parses these as years
-        _NUMERIC_LIKE = re.compile(r"^[+-]?[\d,.\s]+%?$")
-        numeric_str_count = sum(1 for v in str_sample if _NUMERIC_LIKE.match(v.strip()))
+        numeric_str_count = sum(
+            1
+            for v in str_sample
+            if _NUMERIC_LIKE.match(v.strip()) and not DOTTED_DATE.fullmatch(v.strip())
+        )
         if numeric_str_count > len(str_sample) * 0.5:
-            return False
+            return None
 
         # Try to detect a specific date format from sample first.
         # If values clearly match a known format (e.g., %Y-%m-%d), trust the format
         # regardless of column name.
         detected_format = self._detect_date_format(str_sample)
         if detected_format:
-            return True
+            return detected_format
 
         # Fallback to mixed format detection — only if column name suggests dates.
         # This prevents bare strings from being aggressively parsed as dates.
         if not self._column_name_suggests_date(col_name):
-            return False
+            return None
 
         try:
             parsed = pd.to_datetime(str_sample, errors="coerce", format="mixed")
-            return bool(parsed.notna().sum() > len(str_sample) * 0.5)
+            return "mixed" if parsed.notna().sum() > len(str_sample) * 0.5 else None
         except Exception:
-            return False
+            return None
 
     def _column_name_suggests_non_date(self, col_name: str) -> bool:
         """Check if column name suggests it does NOT contain dates."""
         return any(pattern.search(col_name) for pattern in _NON_DATE_COLUMN_PATTERNS)
 
-    def _detect_date_format(self, sample: pd.Series) -> str | None:
+    def _detect_date_format(self, sample: pd.Series | list[str]) -> str | None:
         """Try to detect a consistent date format from sample."""
+        # All supported formats require a year and separated date components.
+        # A label like "Invoice 123456" alone cannot be a date.
+        possible = sum(1 for v in sample if _YEAR.search(str(v)) and _DATE_SEPARATOR.search(str(v)))
+        if possible <= len(sample) * 0.8:
+            return None
         for fmt in _COMMON_DATE_FORMATS:
             try:
                 parsed = pd.to_datetime(sample, format=fmt, errors="coerce")
@@ -245,11 +280,13 @@ class DateNormalizer:
         except Exception:
             return series
 
-    def _convert_text_dates(self, series: pd.Series) -> pd.Series:
+    def _convert_text_dates(
+        self, series: pd.Series, detected_format: str | None = None
+    ) -> pd.Series:
         """Convert text dates to datetime."""
-        # First try to detect a consistent format
-        sample = series.dropna().head(20).astype(str)
-        detected_format = self._detect_date_format(sample)
+        if not detected_format:
+            sample = non_null_sample(series, 20).astype(str)
+            detected_format = self._detect_date_format(sample)
 
         if detected_format:
             # Use the detected format - much faster than format="mixed"

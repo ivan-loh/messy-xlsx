@@ -1,47 +1,17 @@
 """Characterization tests protecting public behavior during architectural refactors."""
 
 import io
-import xml.etree.ElementTree as ET
-import zipfile
 
 import openpyxl
 import pandas as pd
+import pytest
 from pandas.testing import assert_frame_equal
 
 from messy_xlsx import MessyWorkbook, SheetConfig, read_all_sheets, read_excel
 from messy_xlsx.formulas import FormulaConfig, FormulaEvaluationMode
 from messy_xlsx.parsing import HandlerRegistry
 
-
-def _set_formula_cache(path, cell_ref, formula, value):
-    """Inject an Excel-style cached value into an openpyxl-created workbook."""
-    replacement_path = path.with_name(f"{path.stem}-cached{path.suffix}")
-    spreadsheet_namespace = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
-    qualified = f"{{{spreadsheet_namespace}}}"
-    ET.register_namespace("", spreadsheet_namespace)
-    replacement_made = False
-
-    with (
-        zipfile.ZipFile(path, "r") as source,
-        zipfile.ZipFile(replacement_path, "w") as target,
-    ):
-        for entry in source.infolist():
-            content = source.read(entry.filename)
-            if entry.filename == "xl/worksheets/sheet1.xml":
-                root = ET.fromstring(content)
-                cell = root.find(f".//{qualified}c[@r='{cell_ref}']")
-                formula_node = None if cell is None else cell.find(f"{qualified}f")
-                if formula_node is not None and formula_node.text == formula:
-                    value_node = cell.find(f"{qualified}v")
-                    if value_node is None:
-                        value_node = ET.SubElement(cell, f"{qualified}v")
-                    value_node.text = str(value)
-                    content = ET.tostring(root, encoding="utf-8", xml_declaration=False)
-                    replacement_made = True
-            target.writestr(entry, content)
-
-    assert replacement_made, "formula cache placeholder was not found"
-    replacement_path.replace(path)
+pytestmark = pytest.mark.contract
 
 
 class TestPublicApiParity:
@@ -141,7 +111,7 @@ class TestFormulaBoundaryContracts:
         assert cell.formula == "=A2+B2"
         assert cell.value == 30
 
-    def test_cached_only_reads_excel_cached_result(self, temp_dir):
+    def test_cached_only_reads_excel_cached_result(self, temp_dir, set_formula_cache):
         path = temp_dir / "cached_formula.xlsx"
         source = openpyxl.Workbook()
         sheet = source.active
@@ -149,7 +119,7 @@ class TestFormulaBoundaryContracts:
         sheet.append([10, 20, "=A2+B2"])
         source.save(path)
         source.close()
-        _set_formula_cache(path, "C2", "A2+B2", 30)
+        set_formula_cache(path, "C2", "A2+B2", 30)
 
         config = FormulaConfig(mode=FormulaEvaluationMode.CACHED_ONLY)
         with MessyWorkbook(path, formula_config=config) as workbook:
@@ -194,3 +164,24 @@ class TestRegistryContracts:
 
         assert registry.parsed is True
         assert isinstance(result, pd.DataFrame)
+
+
+def test_cached_reads_do_not_initialize_the_formula_engine(
+    tmp_path, monkeypatch, set_formula_cache
+):
+    path = tmp_path / "cached.xlsx"
+    wb = openpyxl.Workbook()
+    wb.active.append(["Amount", "Total"])
+    wb.active.append([12, "=A2*2"])
+    wb.save(path)
+    wb.close()
+    set_formula_cache(path, "B2", "A2*2", 24)
+
+    def unexpected_engine(*args, **kwargs):
+        raise AssertionError("Cached reads do not require a formula evaluator")
+
+    monkeypatch.setattr("messy_xlsx.workbook.FormulaEngine", unexpected_engine)
+    for mode in (FormulaEvaluationMode.CACHED_ONLY, FormulaEvaluationMode.CACHED_WITH_FALLBACK):
+        with MessyWorkbook(path, formula_config=FormulaConfig(mode=mode)) as workbook:
+            assert workbook.to_dataframe()["total"].iloc[0] == 24
+            assert workbook.get_cell("Sheet", 2, 2).value == 24

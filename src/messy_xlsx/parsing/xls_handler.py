@@ -4,9 +4,11 @@
 # Imports
 # ============================================================================
 
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import ExitStack, closing, contextmanager
 
 import pandas as pd
+from python_calamine import CalamineError
 
 from messy_xlsx._source import SourceHandle
 from messy_xlsx.exceptions import FileError, FormatError
@@ -44,61 +46,62 @@ class XLSHandler(FormatHandler):
             if source is not file_source:
                 source.close()
 
+    @contextmanager
+    def _open_book(self, source: SourceHandle) -> Iterator[pd.ExcelFile]:
+        """Try Calamine first, then borrow the source afresh for optional xlrd."""
+        with ExitStack() as stack:
+            backend = stack.enter_context(source.open_backend())
+            try:
+                book = pd.ExcelFile(backend, engine="calamine")
+            except (CalamineError, ValueError) as exc:
+                stack.close()
+                backend = stack.enter_context(source.open_backend())
+                try:
+                    book = pd.ExcelFile(backend, engine="xlrd")
+                except ImportError:
+                    raise exc from None
+            with closing(book):
+                yield book
+
     def _parse_source(
         self,
         source: SourceHandle,
         sheet: str | None,
         options: ParseOptions,
     ) -> pd.DataFrame:
-        """Parse one replayable source view, borrowing afresh for retries."""
-        file_desc = source.description
-        header = 0 if options.header_rows == 1 else None
-
+        """Keep text IDs and missing tokens available until normalization."""
         try:
-            with source.open_backend() as backend_source:
+            with self._open_book(source) as book:
                 df = pd.read_excel(
-                    backend_source,
-                    sheet_name=sheet if sheet else 0,
-                    skiprows=options.skip_rows if options.header_rows <= 1 else 0,
+                    book,
+                    sheet_name=sheet or 0,
+                    skiprows=options.skip_rows,
                     skipfooter=options.skip_footer,
-                    na_values=options.na_values,
-                    header=header,
-                    engine="xlrd",
+                    na_values=["", *options.na_values],
+                    keep_default_na=False,
+                    dtype=object,
+                    header=0 if options.header_rows == 1 else None,
                 )
-        except ImportError:
-            try:
-                with source.open_backend() as backend_source:
-                    df = pd.read_excel(
-                        backend_source,
-                        sheet_name=sheet if sheet else 0,
-                        skiprows=options.skip_rows if options.header_rows <= 1 else 0,
-                        skipfooter=options.skip_footer,
-                        na_values=options.na_values,
-                        header=header,
-                    )
-            except Exception as e:
-                raise FormatError(
-                    f"Cannot parse XLS file (xlrd may be required): {e}",
-                    file_path=file_desc,
-                    detected_format="xls",
-                ) from e
         except PermissionError as e:
             raise FileError(
-                f"Permission denied: {file_desc}",
-                file_path=file_desc,
+                f"Permission denied: {source.description}",
+                file_path=source.description,
                 operation="open",
             ) from e
         except Exception as e:
             raise FormatError(
                 f"Cannot parse XLS file: {e}",
-                file_path=file_desc,
+                file_path=source.description,
                 detected_format="xls",
             ) from e
 
         if options.header_rows > 1:
-            if options.skip_rows > 0:
-                df = df.iloc[options.skip_rows :]
-
+            if len(df) < options.header_rows:
+                raise FormatError(
+                    "XLS has fewer rows than requested headers",
+                    file_path=source.description,
+                    detected_format="xls",
+                )
             df, columns = self._generate_column_names(df, options.header_rows)
             df.columns = columns
             df = df.reset_index(drop=True)
@@ -108,36 +111,22 @@ class XLSHandler(FormatHandler):
         if options.max_rows is not None:
             df = df.iloc[: options.max_rows]
 
-        return df
+        return df.infer_objects()
 
     def get_sheet_names(self, file_source: FileSource | SourceHandle) -> list[str]:
         """Get list of sheet names."""
         source = SourceHandle.coerce(file_source)
         try:
-            file_desc = source.description
-            try:
-                with (
-                    source.open_backend() as backend_source,
-                    closing(pd.ExcelFile(backend_source, engine="xlrd")) as xl_file,
-                ):
-                    return list(xl_file.sheet_names)
-            except ImportError:
-                try:
-                    with (
-                        source.open_backend() as backend_source,
-                        closing(pd.ExcelFile(backend_source)) as xl_file,
-                    ):
-                        return list(xl_file.sheet_names)
-                except Exception:
-                    return ["Sheet1"]
-            except PermissionError as e:
-                raise FileError(
-                    f"Permission denied: {file_desc}",
-                    file_path=file_desc,
-                    operation="get_sheets",
-                ) from e
-            except Exception:
-                return ["Sheet1"]
+            with self._open_book(source) as book:
+                return list(book.sheet_names)
+        except PermissionError as e:
+            raise FileError(
+                f"Permission denied: {source.description}",
+                file_path=source.description,
+                operation="get_sheets",
+            ) from e
+        except Exception:
+            return ["Sheet1"]
         finally:
             if source is not file_source:
                 source.close()
@@ -146,25 +135,10 @@ class XLSHandler(FormatHandler):
         """Validate that file can be parsed."""
         source = SourceHandle.coerce(file_source)
         try:
-            try:
-                with (
-                    source.open_backend() as backend_source,
-                    closing(pd.ExcelFile(backend_source, engine="xlrd")),
-                ):
-                    pass
+            with self._open_book(source):
                 return True, None
-            except ImportError:
-                try:
-                    with (
-                        source.open_backend() as backend_source,
-                        closing(pd.ExcelFile(backend_source)),
-                    ):
-                        pass
-                    return True, None
-                except Exception as e:
-                    return False, str(e)
-            except Exception as e:
-                return False, str(e)
+        except Exception as e:
+            return False, str(e)
         finally:
             if source is not file_source:
                 source.close()

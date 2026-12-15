@@ -7,7 +7,8 @@ projections consumed by the existing parsing and normalization layers.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from bisect import bisect_right
+from dataclasses import dataclass, replace
 from typing import Any, Final
 
 from messy_xlsx.enums import (
@@ -17,8 +18,8 @@ from messy_xlsx.enums import (
     MergeStrategy,
 )
 from messy_xlsx.exceptions import StructureError
-from messy_xlsx.models import SheetConfig, StructureInfo
-from messy_xlsx.parsing.base_handler import ParseOptions
+from messy_xlsx.models import SheetConfig, StructureInfo, TableInfo
+from messy_xlsx.parsing.base_handler import HiddenDimensions, ParseOptions
 
 _STRUCTURE_FORMATS: Final = frozenset({"xlsx", "xlsm", "xltx", "xltm"})
 _TEXT_FORMATS: Final = frozenset({"csv", "tsv", "txt"})
@@ -90,6 +91,8 @@ class ParsePlan:
     column_renames: tuple[tuple[str, str], ...]
     drop_regex: str | None
     drop_conditions: tuple[tuple[Any, Any], ...]
+    hidden_dimensions: HiddenDimensions | None = None
+    max_rows: int | None = None
 
     def to_parse_options(self) -> ParseOptions:
         """Return a fresh mutable projection for the existing handler API."""
@@ -97,11 +100,19 @@ class ParsePlan:
             skip_rows=self.skip_rows,
             header_rows=self.header_rows,
             skip_footer=self.skip_footer,
+            max_rows=self.max_rows,
             merge_strategy=self.merge_strategy,
             ignore_hidden=self.ignore_hidden,
+            _hidden_dimensions=self.hidden_dimensions,
             cell_range=self.cell_range,
             data_only=self.data_only,
             auto_detect_header=self.auto_detect_header,
+            infer_csv_numbers="numbers" not in self.skip_normalization_steps,
+            csv_text_columns=tuple(
+                name
+                for name, hint in self.type_hints
+                if any(token in hint.upper() for token in ("CHAR", "TEXT", "STRING"))
+            ),
         )
 
 
@@ -130,6 +141,7 @@ def compile_parse_plan(
     skip_footer = config.skip_footer
     merge_strategy = config.merge_strategy
     ignore_hidden = not config.include_hidden
+    hidden_dimensions = None
     locale = config.locale
 
     if active_structure is not None:
@@ -141,6 +153,11 @@ def compile_parse_plan(
             merge_strategy = "skip"
         if not active_structure.hidden_rows and not active_structure.hidden_columns:
             ignore_hidden = False
+        elif ignore_hidden and config.evaluate_formulas and not config.cell_range:
+            hidden_dimensions = (
+                tuple(active_structure.hidden_rows),
+                tuple(active_structure.hidden_columns),
+            )
 
     decimal_separator, thousands_separator = _resolve_separators(config, locale)
 
@@ -160,6 +177,7 @@ def compile_parse_plan(
         skip_footer=skip_footer,
         merge_strategy=merge_strategy,
         ignore_hidden=ignore_hidden,
+        hidden_dimensions=hidden_dimensions,
         cell_range=config.cell_range,
         data_only=config.evaluate_formulas,
         auto_detect_header=config.auto_detect and format_type in _TEXT_FORMATS,
@@ -180,6 +198,52 @@ def compile_parse_plan(
             )
             for condition in config.drop_conditions
         ),
+    )
+
+
+def resolve_table_config(
+    config: SheetConfig, structure: StructureInfo, table: TableInfo
+) -> SheetConfig:
+    """Turn a table-local header decision into a physical range exactly once."""
+    skip, headers = config.skip_rows, config.header_rows
+    hidden = []
+    if not config.include_hidden:
+        hidden = sorted(
+            row - table.start_row + 1
+            for row in structure.hidden_rows
+            if table.start_row <= row <= table.end_row
+        )
+    if config.auto_detect:
+        # Resolve both manual and detected offsets in visible rows, just as
+        # for a whole sheet. All coordinates are relative to the table here.
+        local = replace(
+            structure,
+            header_row=table.header_row - table.start_row + 1 if table.header_row else None,
+            header_rows_count=int(table.has_header),
+            header_confidence=table.confidence,
+            hidden_rows=hidden,
+        )
+        skip, headers = _resolve_header_rows(config, local)
+
+    # The range is selected before the reader filters hidden rows. Each
+    # hidden row encountered while skipping extends the physical offset.
+    for row in hidden:
+        if row > skip:
+            break
+        skip += 1
+    bounds = replace(table, start_row=table.start_row + skip)
+    if bounds.start_row > bounds.end_row:
+        raise StructureError("No rows remain in the selected table", detection_phase="header")
+    return replace(
+        config,
+        cell_range=bounds.to_range_string(),
+        skip_rows=0,
+        header_rows=headers,
+        header_detection_mode=HeaderDetectionMode.MANUAL,
+        # The range and headers are final. Reuse the detected locale without
+        # rescanning this sheet for every table in a stream.
+        locale=config.locale or (structure.detected_locale if config.auto_detect else None),
+        auto_detect=False,
     )
 
 
@@ -248,18 +312,77 @@ def _resolve_skip_footer(config: SheetConfig, structure: StructureInfo) -> int:
 
     if structure.num_tables > 1 and structure.table_ranges:
         first_table_end = structure.table_ranges[0]["end_row"]
-        rows_after_first_table = max(0, structure.data_end_row - first_table_end)
+        skip_footer = max(skip_footer, structure.data_end_row - first_table_end)
 
-        if structure.hidden_rows and not config.include_hidden:
-            hidden_after = sum(
-                first_table_end < row <= structure.data_end_row for row in structure.hidden_rows
-            )
-            rows_after_first_table = max(0, rows_after_first_table - hidden_after)
+    # The reader filters visibility before applying a footer count. Both
+    # ordinary footers and table boundaries are physical worksheet positions.
+    if skip_footer and not config.include_hidden:
+        last = structure.data_end_row
+        skip_footer -= sum(last - skip_footer < row <= last for row in structure.hidden_rows)
+    return max(0, skip_footer)
 
-        if rows_after_first_table > 0:
-            skip_footer = max(skip_footer, rows_after_first_table)
 
-    return skip_footer
+def resolve_empty_selection(
+    config: SheetConfig, structure: StructureInfo | None, plan: ParsePlan
+) -> tuple[ParsePlan, ParsePlan | None]:
+    """Select the initial read and at most one fallback for an empty result."""
+    if structure is None or not plan.skip_footer or config.skip_footer or config.cell_range:
+        return plan, None
+
+    # A title or a header separated from its records by two blank rows
+    # can look like a complete table. A later section with its own confident
+    # labels takes precedence over joining unrelated sections.
+    hidden = sorted(structure.hidden_rows) if not config.include_hidden else []
+
+    def visible_through(row: int) -> int:
+        return row - bisect_right(hidden, row)
+
+    allow_header = (
+        config.header_detection_mode != HeaderDetectionMode.MANUAL
+        and not config.skip_rows
+        and config.header_rows == 1
+    )
+    last = visible_through(structure.data_end_row)
+    cutoff = last - plan.skip_footer
+    body_end = visible_through(structure.data_end_row - structure.suggested_skip_footer)
+    fallback = replace(plan, skip_footer=0)
+    for table in structure.table_ranges:
+        end = visible_through(table["end_row"])
+        before = visible_through(table["start_row"] - 1)
+        if end <= max(cutoff, before):
+            continue
+        skip = plan.skip_rows
+        header = table.get("header_row")
+        if (
+            allow_header
+            and header
+            and table.get("confidence", 0) >= config.header_confidence_threshold
+        ):
+            skip = visible_through(header - 1)
+        if end <= skip + plan.header_rows:
+            continue
+        # Keep a genuine trailing footer when it still leaves records.
+        if body_end > max(before, cutoff, skip + plan.header_rows):
+            end = min(end, body_end)
+        fallback = replace(plan, skip_rows=skip, skip_footer=last - end)
+        break
+
+    # Skip a predictably empty read. A retry is only needed if normalization
+    # removes the apparent records (for example, rows of missing markers).
+    if cutoff <= plan.skip_rows + plan.header_rows:
+        return _bound_inferred_footer(fallback, last), None
+    return _bound_inferred_footer(plan, last), _bound_inferred_footer(fallback, last)
+
+
+def _bound_inferred_footer(selection: ParsePlan, last: int) -> ParsePlan:
+    # An inferred cutoff is an absolute position in the visible rows.
+    # A merge or formatting below the last value can extend the reader's
+    # buffer, so subtracting a footer count from its length is unreliable.
+    if not selection.skip_footer:
+        return selection
+    stop = last - selection.skip_footer
+    size = max(0, stop - selection.skip_rows - selection.header_rows)
+    return replace(selection, skip_footer=0, max_rows=size)
 
 
 def _resolve_separators(

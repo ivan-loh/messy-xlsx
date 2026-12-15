@@ -1,157 +1,131 @@
-"""Performance tests for large files."""
+"""Representative large workloads and deterministic cache and iterator contracts."""
 
-import time
+from itertools import islice
 from pathlib import Path
+from unittest.mock import Mock
 
 import openpyxl
+import pandas as pd
 import pytest
+from python_calamine import load_workbook
 
-from messy_xlsx import MessyWorkbook
+from messy_xlsx import MessyWorkbook, SheetConfig
+from messy_xlsx.cache import get_structure_cache
 
 
-class TestLargeFilePerformance:
-    """Test performance on large files."""
+@pytest.mark.slow
+@pytest.mark.parametrize(("height", "width"), [(10000, 3), (10, 1000)], ids=["tall", "wide"])
+def test_large_rectangular_reads(benchmark, tmp_path, height, width):
+    """Time complete parses and then check every distinct row and column."""
+    path = tmp_path / "table.xlsx"
+    headers = [f"Field_{i}" for i in range(width)]
+    wb = openpyxl.Workbook(write_only=True)
+    ws = wb.create_sheet()
+    ws.append(headers)
+    for row in range(height):
+        start = row * width
+        ws.append(list(range(start, start + width)))
+    wb.save(path)
+    wb.close()
 
-    @pytest.mark.slow
-    def test_10k_rows_performance(self, temp_dir):
-        """Test parsing 10,000 rows completes in reasonable time."""
-        file_path = temp_dir / "10k_rows.xlsx"
+    def parse():
+        with MessyWorkbook(path) as workbook:
+            return workbook.to_dataframe()
 
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.append(["ID", "Name", "Value"])
+    def clear_structure():
+        get_structure_cache().invalidate(path)
 
-        for i in range(10000):
-            ws.append([i, f"Item_{i}", i * 1.5])
+    frame = benchmark.pedantic(parse, setup=clear_structure, rounds=3)
+    assert list(frame.columns) == [header.lower() for header in headers]
+    assert frame.shape == (height, width)
+    assert frame.to_numpy().ravel().tolist() == list(range(height * width))
 
-        wb.save(file_path)
-        wb.close()
 
-        start = time.time()
+@pytest.mark.slow
+def test_largest_sample_workbooks():
+    """Check the full shape and a raw prefix of each of the largest sample tables."""
+    samples = Path(__file__).parents[1] / "samples"
+    paths = sorted(
+        (p for p in samples.glob("*.xlsx") if not p.name.startswith("~$")),
+        key=lambda p: (-p.stat().st_size, p.name),
+    )
+    assert paths, "The workbook corpus is empty"
+    config = SheetConfig(
+        auto_detect=False,
+        header_rows=0,
+        normalize=False,
+        include_hidden=True,
+        merge_strategy="skip",
+    )
+    for path in paths[:3]:
+        with load_workbook(path) as reference:
+            sheet = reference.get_sheet_by_index(0)
+            assert sheet.end is not None
+            height, width = sheet.end[0] + 1, sheet.end[1] + 1
+            prefix = list(islice(sheet.iter_rows(), 12))
+            expected = pd.DataFrame(
+                [[None] * sheet.start[1] + [None if v == "" else v for v in row] for row in prefix],
+                dtype=object,
+            )
+        with MessyWorkbook(path, sheet_config=config) as workbook:
+            frame = workbook.to_dataframe()
+        assert frame.shape == (height, width), path.name
+        expected.columns = [f"col_{i}" for i in range(width)]
+        actual = frame.head(len(prefix)).astype(object)
+        pd.testing.assert_frame_equal(
+            actual.where(actual.notna(), None), expected, check_exact=True
+        )
 
-        with MessyWorkbook(file_path) as mwb:
-            df = mwb.to_dataframe()
-            assert len(df) == 10000
 
-        elapsed = time.time() - start
-        assert elapsed < 30  # Should complete in under 30 seconds
+def test_structure_cache_reused_across_workbook_instances(sample_xlsx, monkeypatch):
+    """Verify a miss, a hit, and a fresh scan after invalidation without timing them."""
+    cache = get_structure_cache()
+    cache.invalidate(sample_xlsx)
+    hits = []
+    original_get = cache.get
 
-    @pytest.mark.slow
-    def test_1000_columns_performance(self, temp_dir):
-        """Test parsing 1000 columns."""
-        file_path = temp_dir / "1000_cols.xlsx"
+    def lookup(*args, **kwargs):
+        result = original_get(*args, **kwargs)
+        hits.append(result is not None)
+        return result
 
-        wb = openpyxl.Workbook()
-        ws = wb.active
+    monkeypatch.setattr(cache, "get", lookup)
+    with MessyWorkbook(sample_xlsx) as workbook:
+        first = workbook.get_structure()
+    first.hidden_rows.append(999)
+    with MessyWorkbook(sample_xlsx) as workbook:
+        cached = workbook.get_structure()
+    assert cached.hidden_rows == []
+    assert cache.invalidate(sample_xlsx) == 1
+    with MessyWorkbook(sample_xlsx) as workbook:
+        refreshed = workbook.get_structure()
+    assert cached == refreshed
+    assert (cached.header_row, cached.data_end_row, cached.data_end_col) == (1, 4, 3)
+    assert hits == [False, True, False]
 
-        headers = [f"Col_{i}" for i in range(1000)]
-        ws.append(headers)
 
-        for _ in range(10):
-            ws.append(list(range(1000)))
+def test_row_iterator_reads_only_requested_coordinates(tmp_path, monkeypatch):
+    """Observe cell access as each row is requested, including early termination."""
+    path = tmp_path / "range.xlsx"
+    wb = openpyxl.Workbook()
+    wb.active.append(["ID", "Double", "Triple", "Extra"])
+    for row in range(1000):
+        wb.active.append([row, row * 2, row * 3, -row])
+    wb.save(path)
+    wb.close()
 
-        wb.save(file_path)
-        wb.close()
-
-        start = time.time()
-
-        with MessyWorkbook(file_path) as mwb:
-            df = mwb.to_dataframe()
-            assert len(df.columns) == 1000
-
-        elapsed = time.time() - start
-        assert elapsed < 30
-
-    def test_existing_large_samples(self):
-        """Test existing large sample files."""
-        samples_dir = Path(__file__).parent.parent / "samples"
-
-        large_files = [
-            "sales_transactions.xlsx",
-            "customers.xlsx",
-            "job_operations.xlsx",
+    with MessyWorkbook(path) as workbook:
+        sheet = workbook.get_sheet()
+        read = Mock(wraps=sheet.get_cell)
+        monkeypatch.setattr(sheet, "get_cell", read)
+        rows = sheet.iter_rows(min_row=2, max_row=100, min_col=2, max_col=3)
+        read.assert_not_called()
+        assert [cell.value for cell in next(rows)] == [0, 0]
+        assert read.call_count == 2
+        assert [[cell.value for cell in row] for row in rows] == [
+            [2 * i, 3 * i] for i in range(1, 99)
         ]
-
-        for filename in large_files:
-            file_path = samples_dir / filename
-            if not file_path.exists():
-                continue
-
-            start = time.time()
-
-            with MessyWorkbook(file_path) as wb:
-                df = wb.to_dataframe()
-                assert df is not None
-
-            elapsed = time.time() - start
-            # Should complete reasonably fast
-            assert elapsed < 60  # 1 minute max
-
-
-class TestStructureDetectionPerformance:
-    """Test performance of structure detection."""
-
-    def test_header_detection_fast(self, temp_dir):
-        """Test header detection completes quickly."""
-        file_path = temp_dir / "detect_perf.xlsx"
-
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.append(["Header1", "Header2", "Header3"])
-        for i in range(1000):
-            ws.append([i, i * 2, i * 3])
-        wb.save(file_path)
-        wb.close()
-
-        start = time.time()
-
-        with MessyWorkbook(file_path) as mwb:
-            structure = mwb.get_structure()
-            assert structure.header_row is not None
-
-        elapsed = time.time() - start
-        assert elapsed < 5  # Detection should be fast
-
-    def test_cache_effectiveness(self, sample_xlsx):
-        """Test that caching improves performance."""
-        # First call (not cached)
-        start1 = time.time()
-        with MessyWorkbook(sample_xlsx) as wb:
-            structure1 = wb.get_structure()
-        time1 = time.time() - start1
-
-        # Second call (should use cache)
-        start2 = time.time()
-        with MessyWorkbook(sample_xlsx) as wb:
-            structure2 = wb.get_structure()
-        time2 = time.time() - start2
-
-        # Second call should be faster or similar
-        assert time2 <= time1 * 2  # Allow some variance
-        assert structure1.header_row == structure2.header_row
-
-
-class TestMemoryUsage:
-    """Test memory efficiency."""
-
-    def test_iterator_doesnt_load_all(self, temp_dir):
-        """Test that iteration doesn't load entire file."""
-        file_path = temp_dir / "iterate.xlsx"
-
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.append(["A", "B"])
-        for i in range(1000):
-            ws.append([i, i * 2])
-        wb.save(file_path)
-        wb.close()
-
-        with MessyWorkbook(file_path) as mwb:
-            sheet = mwb.get_sheet(mwb.sheet_names[0])
-
-            # Iterate through rows
-            row_count = 0
-            for _row in sheet.iter_rows(min_row=2, max_row=100):
-                row_count += 1
-
-            assert row_count <= 99  # Should iterate without loading all
+        assert read.call_count == 198
+        read.reset_mock()
+        assert [cell.value for cell in next(sheet.iter_rows(min_row=401))] == [399, 798, 1197, -399]
+        assert read.call_count == 4

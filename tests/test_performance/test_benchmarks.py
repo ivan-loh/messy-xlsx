@@ -5,9 +5,11 @@ Run with:
 """
 
 import openpyxl
+import pandas as pd
 import pytest
 
 from messy_xlsx import MessyWorkbook, SheetConfig
+from messy_xlsx.cache import get_structure_cache
 
 # ============================================================================
 # Fixtures
@@ -20,9 +22,13 @@ def xlsx_1000_rows(temp_dir):
     file_path = temp_dir / "bench_1000.xlsx"
     wb = openpyxl.Workbook()
     ws = wb.active
+    ws.title = "Orders"
+    wb.create_sheet("配送")
     ws.append(["id", "name", "amount", "date", "status"])
     for i in range(1000):
-        ws.append([i, f"Item {i}", round(i * 3.14, 2), "2024-01-15", "active"])
+        ws.append(
+            [i, f"Item {i}", i * 3.125, f"2024-01-{1 + i % 28:02d}", "active" if i % 2 else "held"]
+        )
     wb.save(file_path)
     wb.close()
     return file_path
@@ -51,99 +57,91 @@ def csv_1000_rows(temp_dir):
     file_path = temp_dir / "bench_1000.csv"
     lines = ["id,name,amount,date,status"]
     for i in range(1000):
-        lines.append(f"{i},Item {i},{round(i * 3.14, 2)},2024-01-15,active")
+        status = "active" if i % 2 else "held"
+        lines.append(f"{i},Item {i},{i * 3.125},2024-01-{1 + i % 28:02d},{status}")
     file_path.write_text("\n".join(lines))
     return file_path
 
 
-# ============================================================================
-# Parse benchmarks
-# ============================================================================
+def _measure_cold_read(benchmark, path, target):
+    """Evict just the relevant structure outside the timed part of each round."""
+
+    def setup():
+        get_structure_cache().invalidate(path)
+
+    return benchmark.pedantic(target, setup=setup, rounds=5)
 
 
 @pytest.mark.slow
-class TestParseBenchmarks:
-    """Benchmark core parsing operations."""
+@pytest.mark.parametrize(
+    ("source", "normalize", "auto_detect"),
+    [
+        ("xlsx_1000_rows", True, True),
+        ("xlsx_1000_rows", False, True),
+        ("xlsx_1000_rows", True, False),
+        ("csv_1000_rows", True, True),
+    ],
+    ids=["xlsx", "xlsx-raw", "xlsx-manual", "csv"],
+)
+def test_parse_1000_rows(benchmark, request, source, normalize, auto_detect):
+    path = request.getfixturevalue(source)
+    config = SheetConfig(normalize=normalize, auto_detect=auto_detect)
 
-    def test_parse_1000_rows(self, benchmark, xlsx_1000_rows):
-        """Benchmark: parse 1000-row XLSX file."""
+    def parse():
+        with MessyWorkbook(path, sheet_config=config) as wb:
+            return wb.to_dataframe()
 
-        def parse():
-            with MessyWorkbook(xlsx_1000_rows) as wb:
-                return wb.to_dataframe()
-
-        df = benchmark(parse)
-        assert len(df) == 1000
-
-    def test_parse_1000_rows_no_normalization(self, benchmark, xlsx_1000_rows):
-        """Benchmark: parse 1000-row XLSX without normalization."""
-        config = SheetConfig(normalize=False)
-
-        def parse():
-            with MessyWorkbook(xlsx_1000_rows, sheet_config=config) as wb:
-                return wb.to_dataframe()
-
-        df = benchmark(parse)
-        assert len(df) == 1000
-
-    def test_parse_1000_rows_no_auto_detect(self, benchmark, xlsx_1000_rows):
-        """Benchmark: parse 1000-row XLSX without structure detection."""
-        config = SheetConfig(auto_detect=False)
-
-        def parse():
-            with MessyWorkbook(xlsx_1000_rows, sheet_config=config) as wb:
-                return wb.to_dataframe()
-
-        df = benchmark(parse)
-        assert len(df) == 1000
-
-    def test_parse_csv_1000_rows(self, benchmark, csv_1000_rows):
-        """Benchmark: parse 1000-row CSV file."""
-
-        def parse():
-            with MessyWorkbook(csv_1000_rows) as wb:
-                return wb.to_dataframe()
-
-        df = benchmark(parse)
-        assert len(df) == 1000
-
-    def test_parse_with_merged_cells(self, benchmark, xlsx_with_merged):
-        """Benchmark: parse XLSX with merged cells (fill strategy)."""
-        config = SheetConfig(merge_strategy="fill")
-
-        def parse():
-            with MessyWorkbook(xlsx_with_merged, sheet_config=config) as wb:
-                return wb.to_dataframe()
-
-        df = benchmark(parse)
-        assert len(df) == 100
-
-
-# ============================================================================
-# Structure detection benchmarks
-# ============================================================================
+    frame = _measure_cold_read(benchmark, path, parse)
+    dates = [f"2024-01-{1 + i % 28:02d}" for i in range(1000)]
+    expected = pd.DataFrame(
+        {
+            "id": range(1000),
+            "name": [f"Item {i}" for i in range(1000)],
+            "amount": [i * 3.125 for i in range(1000)],
+            "date": pd.to_datetime(dates) if normalize else dates,
+            "status": ["held", "active"] * 500,
+        }
+    )
+    pd.testing.assert_frame_equal(frame, expected, check_exact=True)
 
 
 @pytest.mark.slow
-class TestStructureDetectionBenchmarks:
-    """Benchmark structure analysis operations."""
+def test_parse_with_merged_cells(benchmark, xlsx_with_merged):
+    config = SheetConfig(merge_strategy="fill")
 
-    def test_structure_detection_1000_rows(self, benchmark, xlsx_1000_rows):
-        """Benchmark: structure detection on 1000-row file."""
+    def parse():
+        with MessyWorkbook(xlsx_with_merged, sheet_config=config) as wb:
+            return wb.to_dataframe()
 
-        def detect():
-            with MessyWorkbook(xlsx_1000_rows) as wb:
-                return wb.get_structure()
+    frame = _measure_cold_read(benchmark, xlsx_with_merged, parse)
+    assert frame.to_dict("list") == {
+        "category": [f"Cat {group}" for group in range(10) for _ in range(10)],
+        "item": [f"Item {i}" for i in range(100)],
+        "value": [i * 2.5 for i in range(100)],
+    }
 
-        structure = benchmark(detect)
-        assert structure.header_row is not None
 
-    def test_sheet_names_lookup(self, benchmark, xlsx_1000_rows):
-        """Benchmark: reading sheet names from XLSX."""
+@pytest.mark.slow
+@pytest.mark.parametrize("cached", [False, True], ids=["cold", "cached"])
+def test_structure_detection_1000_rows(benchmark, xlsx_1000_rows, cached):
+    def detect():
+        with MessyWorkbook(xlsx_1000_rows) as wb:
+            return wb.get_structure()
 
-        def get_names():
-            with MessyWorkbook(xlsx_1000_rows) as wb:
-                return wb.sheet_names
+    if cached:
+        detect()
+        structure = benchmark.pedantic(detect, rounds=5)
+    else:
+        structure = _measure_cold_read(benchmark, xlsx_1000_rows, detect)
+    assert (structure.header_row, structure.header_rows_count) == (1, 1)
+    assert (structure.data_start_row, structure.data_end_row) == (1, 1001)
+    assert (structure.data_start_col, structure.data_end_col) == (1, 5)
 
-        names = benchmark(get_names)
-        assert len(names) >= 1
+
+@pytest.mark.slow
+def test_sheet_names_lookup(benchmark, xlsx_1000_rows):
+    def get_names():
+        with MessyWorkbook(xlsx_1000_rows) as wb:
+            return wb.sheet_names
+
+    assert benchmark.pedantic(get_names, rounds=5) == ["Orders", "配送"]

@@ -1,135 +1,121 @@
-"""Tests for formula evaluation mode configurations."""
+"""Formula policies for individual cells and bulk reads."""
+
+import sys
+from unittest.mock import Mock
 
 import openpyxl
 import pytest
 
 from messy_xlsx import MessyWorkbook, SheetConfig
-from messy_xlsx.formulas import CircularRefStrategy, FormulaConfig, FormulaEvaluationMode
+from messy_xlsx.exceptions import CircularReferenceError, UnsupportedFunctionError
+from messy_xlsx.formulas import (
+    CircularRefStrategy,
+    FormulaConfig,
+    FormulaEngine,
+    FormulaEvaluationMode,
+)
+
+pytestmark = pytest.mark.contract
 
 
-class TestFormulaEvaluationModes:
-    """Test all formula evaluation modes."""
-
-    @pytest.mark.parametrize(
-        "mode",
-        [
-            FormulaEvaluationMode.DISABLED,
-            FormulaEvaluationMode.CACHED_ONLY,
-            FormulaEvaluationMode.CACHED_WITH_FALLBACK,
-            FormulaEvaluationMode.ALWAYS_EVALUATE,
-        ],
-    )
-    def test_formula_modes(self, temp_dir, mode):
-        """Test all formula evaluation modes produce consistent DataFrame output.
-
-        Note: formula modes only affect get_cell(), not to_dataframe().
-        to_dataframe() always uses data_only=True. This test verifies that
-        different modes don't crash the pipeline and produce identical results.
-        """
-        file_path = temp_dir / f"formulas_{mode.value}.xlsx"
-
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.append(["A", "B", "Sum"])
-        ws["A2"] = 10
-        ws["B2"] = 20
-        ws["C2"] = "=A2+B2"
-        wb.save(file_path)
-        wb.close()
-
-        config = FormulaConfig(mode=mode)
-
-        with MessyWorkbook(file_path, formula_config=config) as mwb:
-            df = mwb.to_dataframe()
-            assert len(df) == 1
-            assert df.iloc[0]["a"] == 10
-            assert df.iloc[0]["b"] == 20
-
-    def test_dataframe_can_preserve_formula_expressions(self, temp_dir):
-        """SheetConfig.evaluate_formulas=False returns formula expressions."""
-        file_path = temp_dir / "formula_expression.xlsx"
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.append(["A", "B", "Sum"])
-        ws.append([10, 20, "=A2+B2"])
-        wb.save(file_path)
-        wb.close()
-
-        config = SheetConfig(evaluate_formulas=False)
-        with MessyWorkbook(file_path, sheet_config=config) as mwb:
-            df = mwb.to_dataframe()
-
-        assert df.iloc[0]["sum"] == "=A2+B2"
+@pytest.fixture
+def formula_path(tmp_path, set_formula_cache):
+    path = tmp_path / "formulas.xlsx"
+    wb = openpyxl.Workbook()
+    wb.active.append(["A", "B", "Sum"])
+    wb.active.append([10, 20, "=A2+B2"])
+    wb.active.append([30, 40, "=A3+B3"])
+    wb.save(path)
+    wb.close()
+    # A stale cache distinguishes a cached read from a fresh evaluation.
+    set_formula_cache(path, "C2", "A2+B2", 29)
+    return path
 
 
-class TestCircularReferenceStrategies:
-    """Test circular reference handling strategies."""
+@pytest.mark.parametrize(
+    ("mode", "expected", "references"),
+    [
+        (FormulaEvaluationMode.DISABLED, ["=A2+B2", "=A3+B3"], []),
+        (FormulaEvaluationMode.CACHED_ONLY, [29, None], []),
+        (FormulaEvaluationMode.CACHED_WITH_FALLBACK, [29, 70], ["Sheet!C3"]),
+        (FormulaEvaluationMode.ALWAYS_EVALUATE, [30, 70], ["Sheet!C2", "Sheet!C3"]),
+    ],
+)
+def test_formula_modes(formula_path, mode, expected, references, monkeypatch):
+    backend = Mock()
+    evaluate = backend.Evaluator.return_value.evaluate
+    evaluate.side_effect = {"Sheet!C2": 30, "Sheet!C3": 70}.__getitem__
+    monkeypatch.setitem(sys.modules, "xlcalculator", backend)
+    monkeypatch.setitem(sys.modules, "formulas", None)
+    with MessyWorkbook(formula_path, formula_config=FormulaConfig(mode=mode)) as workbook:
+        cells = [workbook.get_cell("Sheet", row, 3) for row in (2, 3)]
+        assert [cell.formula for cell in cells] == ["=A2+B2", "=A3+B3"]
+        assert [cell.value for cell in cells] == expected
+        assert workbook.get_cell("Sheet", 2, 1).value == 10
 
-    @pytest.mark.parametrize(
-        "strategy",
-        [
-            CircularRefStrategy.ERROR,
-            CircularRefStrategy.RETURN_CACHED,
-            CircularRefStrategy.ITERATE,
-        ],
-    )
-    def test_circular_strategies(self, temp_dir, strategy):
-        """Test all circular reference strategies."""
-        file_path = temp_dir / f"circular_{strategy.value}.xlsx"
-
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws["A1"] = "=B1+1"
-        ws["B1"] = "=A1+1"
-        wb.save(file_path)
-        wb.close()
-
-        config = FormulaConfig(mode=FormulaEvaluationMode.CACHED_ONLY, circular_strategy=strategy)
-
-        with MessyWorkbook(file_path, formula_config=config) as mwb:
-            # Should handle based on strategy
-            df = mwb.to_dataframe()
-            assert df is not None
+        # Bulk reads independently select cached values or formula expressions.
+        frame = workbook.to_dataframe()
+        assert frame[["a", "b"]].values.tolist() == [[10, 20], [30, 40]]
+        assert frame["sum"].iloc[0] == 29
+        assert frame["sum"].isna().tolist() == [False, True]
+        expressions = workbook.to_dataframe(config=SheetConfig(evaluate_formulas=False))
+        assert expressions["sum"].tolist() == ["=A2+B2", "=A3+B3"]
+    assert [call.args[0] for call in evaluate.call_args_list] == references
 
 
-class TestUnsupportedFunctionHandling:
-    """Test handling of unsupported functions."""
+@pytest.mark.parametrize(
+    ("strategy", "cached", "expected"),
+    [
+        (CircularRefStrategy.ERROR, 17, CircularReferenceError),
+        (CircularRefStrategy.RETURN_CACHED, None, CircularReferenceError),
+        (CircularRefStrategy.RETURN_CACHED, 17, 17),
+        (CircularRefStrategy.ITERATE, None, 0),
+        (CircularRefStrategy.ITERATE, 17, 17),
+    ],
+)
+def test_circular_strategies(strategy, cached, expected, monkeypatch):
+    """Resolve A1 -> B1 -> A1 through the public evaluator at each dependency."""
+    config = FormulaConfig(mode=FormulaEvaluationMode.ALWAYS_EVALUATE, circular_strategy=strategy)
+    monkeypatch.setitem(sys.modules, "xlcalculator", None)
+    monkeypatch.setitem(sys.modules, "formulas", None)
+    engine = FormulaEngine(config)
 
-    def test_raise_on_unsupported_true(self, temp_dir):
-        """Test raising error on unsupported functions."""
-        file_path = temp_dir / "unsupported_raise.xlsx"
+    def resolve(reference):
+        if reference == "Sheet!A1":
+            return engine.evaluate("Sheet", 1, 2)
+        assert reference == "Sheet!B1"
+        return engine.evaluate("Sheet", 1, 1, cached_value=cached)
 
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.append(["Function"])
-        ws["A2"] = "=UNKNOWNFUNC(123)"
-        wb.save(file_path)
-        wb.close()
+    monkeypatch.setattr(engine, "_evaluate_formula", resolve)
+    if expected is CircularReferenceError:
+        with pytest.raises(CircularReferenceError) as caught:
+            engine.evaluate("Sheet", 1, 1)
+        assert caught.value.context["cycle"] == ["Sheet!A1", "Sheet!B1", "Sheet!A1"]
+        # A failed cycle must not leave either coordinate marked in progress.
+        monkeypatch.setattr(engine, "_evaluate_formula", lambda ref: 42)
+        assert engine.evaluate("Sheet", 1, 1) == 42
+        assert engine.evaluate("Sheet", 1, 2) == 42
+    else:
+        assert engine.evaluate("Sheet", 1, 1) == expected
 
-        config = FormulaConfig(mode=FormulaEvaluationMode.CACHED_ONLY, raise_on_unsupported=True)
 
-        with MessyWorkbook(file_path, formula_config=config) as mwb:
-            # Should handle gracefully with cached values
-            df = mwb.to_dataframe()
-            assert df is not None
+@pytest.mark.parametrize("strict", [False, True])
+def test_unsupported_function_policy(tmp_path, monkeypatch, strict):
+    path = tmp_path / "unsupported.xlsx"
+    wb = openpyxl.Workbook()
+    wb.active["D7"] = "=UNKNOWNFUNC(123)"
+    wb.save(path)
+    wb.close()
 
-    def test_raise_on_unsupported_false(self, temp_dir):
-        """Test placeholder on unsupported functions."""
-        file_path = temp_dir / "unsupported_placeholder.xlsx"
-
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.append(["Function"])
-        ws["A2"] = "=UNKNOWNFUNC(123)"
-        wb.save(file_path)
-        wb.close()
-
-        config = FormulaConfig(
-            mode=FormulaEvaluationMode.CACHED_ONLY,
-            raise_on_unsupported=False,
-            unsupported_value="N/A",
-        )
-
-        with MessyWorkbook(file_path, formula_config=config) as mwb:
-            df = mwb.to_dataframe()
-            assert df is not None
+    monkeypatch.setitem(sys.modules, "xlcalculator", None)
+    monkeypatch.setitem(sys.modules, "formulas", None)
+    config = FormulaConfig(raise_on_unsupported=strict, unsupported_value="unresolved")
+    with MessyWorkbook(path, formula_config=config) as workbook:
+        if strict:
+            with pytest.raises(UnsupportedFunctionError) as caught:
+                workbook.get_cell("Sheet", 7, 4)
+            assert caught.value.context["cell_ref"] == "Sheet!D7"
+        else:
+            cell = workbook.get_cell("Sheet", 7, 4)
+            assert cell.value == "unresolved"
+            assert cell.formula == "=UNKNOWNFUNC(123)"

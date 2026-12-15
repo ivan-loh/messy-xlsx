@@ -1,5 +1,8 @@
 """Unit tests for XLSXHandler."""
 
+import pandas as pd
+import pytest
+
 from messy_xlsx.parsing import ParseOptions, XLSXHandler
 
 
@@ -22,9 +25,11 @@ class TestXLSXHandler:
 
         df = handler.parse(sample_xlsx, "Data", options)
 
-        assert df is not None
-        assert len(df) == 3
-        assert list(df.columns) == ["Name", "Age", "City"]
+        assert df.to_dict("list") == {
+            "Name": ["Alice", "Bob", "Charlie"],
+            "Age": [30, 25, 35],
+            "City": ["New York", "Los Angeles", "Chicago"],
+        }
 
     def test_get_sheet_names(self, sample_xlsx):
         """Test getting sheet names."""
@@ -32,8 +37,7 @@ class TestXLSXHandler:
 
         sheet_names = handler.get_sheet_names(sample_xlsx)
 
-        assert len(sheet_names) == 1
-        assert "Data" in sheet_names
+        assert sheet_names == ["Data"]
 
     def test_validate_file(self, sample_xlsx):
         """Test file validation."""
@@ -47,28 +51,31 @@ class TestXLSXHandler:
     def test_handle_merged_cells(self, merged_cells_xlsx):
         """Test handling merged cells."""
         handler = XLSXHandler()
-        options = ParseOptions(merge_strategy="fill")
+        options = ParseOptions(merge_strategy="fill", header_rows=2)
 
         df = handler.parse(merged_cells_xlsx, "Data", options)
 
-        assert df is not None
-        assert len(df) > 0
+        assert df.to_dict("list") == {
+            "Sales Report__Region": ["North", "South"],
+            "Sales Report__Q1": [100, 200],
+            "Sales Report__Q2": [150, 250],
+        }
 
-    def test_skip_rows_config(self, messy_xlsx):
-        """Test skip_rows configuration."""
-        handler = XLSXHandler()
-        options = ParseOptions(skip_rows=3)  # Skip metadata rows
-
-        df = handler.parse(messy_xlsx, "Report", options)
-
-        assert df is not None
-
-    def test_parse_formulas(self, messy_xlsx):
-        """Test parsing files with formulas."""
-        handler = XLSXHandler()
-        options = ParseOptions(data_only=False)
-
-        df = handler.parse(messy_xlsx, "Report", options)
-
-        # Should return data (cached values or formulas)
-        assert df is not None
+    @pytest.mark.parametrize("data_only", [False, True])
+    def test_skip_metadata_and_read_formulas(self, messy_xlsx, data_only):
+        """Uncached formulas have empty values unless formula text is requested."""
+        options = ParseOptions(skip_rows=3, data_only=data_only)
+        actual = XLSXHandler().parse(messy_xlsx, "Report", options)
+        expected = pd.DataFrame(
+            [
+                ["Widget A", 1000, 1200, None if data_only else "=B5+C5"],
+                ["Widget B", 800, 950, None if data_only else "=B6+C6"],
+                [None] * 4,
+                [
+                    "Grand Total",
+                    *([None] * 3 if data_only else ["=SUM(B5:B6)", "=SUM(C5:C6)", "=SUM(D5:D6)"]),
+                ],
+            ],
+            columns=["Product", "Q1 Sales", "Q2 Sales", "Total"],
+        )
+        pd.testing.assert_frame_equal(actual, expected, check_exact=True)

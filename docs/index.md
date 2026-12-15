@@ -53,13 +53,13 @@ Use `MessyWorkbook` for buffers, CSV/TSV files, and unfiltered all-sheet reads.
 ## Requirements
 
 - Python >= 3.11
-- fastexcel >= 0.19
+- python-calamine >= 0.10.0
 - numpy >= 2.4
 - openpyxl >= 3.1.5
 - pandas >= 3.0
 - pyarrow >= 23.0
 
-Legacy XLS support requires the optional `xlrd >= 2.0.2` dependency. Individual
-cell formula evaluation can use the optional `formulas >= 1.3.4` dependency;
-DataFrame parsing reads saved formula results by default and does not recalculate
+Calamine handles XLS files by default. Installing `xlrd >= 2.0.2` adds a
+fallback for XLS files Calamine cannot open. Individual cell formula evaluation can use the optional
+`formulas >= 1.3.4` dependency. DataFrame parsing reads saved formula results by default and does not recalculate
 the workbook. See [Installation and basic usage](getting-started.md#installation).

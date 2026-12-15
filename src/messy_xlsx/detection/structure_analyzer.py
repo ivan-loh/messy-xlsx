@@ -4,13 +4,29 @@
 # Imports
 # ============================================================================
 
+import re
+from collections import Counter, deque
+from collections.abc import Iterable, Sequence
 from contextlib import ExitStack
-from typing import Any
+from dataclasses import dataclass, field
+from itertools import islice
+from typing import Any, NamedTuple
+from xml.parsers import expat
+from zipfile import BadZipFile, ZipFile
 
 import openpyxl
+from openpyxl.cell.read_only import ReadOnlyCell
+from openpyxl.styles.stylesheet import apply_stylesheet
+from openpyxl.utils import coordinate_to_tuple, range_boundaries
+from openpyxl.xml.constants import MAX_COLUMN, SHEET_MAIN_NS
+from openpyxl.xml.functions import iterparse
+from python_calamine import CalamineError
 
+from messy_xlsx._ooxml import read_xml_part, worksheet_paths
 from messy_xlsx._source import SourceHandle, SourceInput
+from messy_xlsx._worksheet import calamine_sheet, merged_ranges, worksheet_parser
 from messy_xlsx.cache import StructureCache, get_structure_cache
+from messy_xlsx.detection.header_detector import looks_like_pivot
 from messy_xlsx.detection.locale_detector import LocaleDetector
 from messy_xlsx.exceptions import StructureError
 from messy_xlsx.models import StructureInfo, TableInfo
@@ -22,10 +38,78 @@ from messy_xlsx.models import StructureInfo, TableInfo
 MAX_ANALYSIS_ROWS = 10_000
 MAX_SAMPLE_ROWS = 1_000
 
+_ROW_INDEX = re.compile(rb""" r=["']([0-9]{1,7})["']""")
+_WIDE_COLUMN = re.compile(rb""" r=["'][A-Z]{2}""")
+_VERY_WIDE_COLUMN = re.compile(rb""" r=["'][A-Z]{3}""")
+
 
 # ============================================================================
 # Core
 # ============================================================================
+
+
+class _SampleCell(NamedTuple):
+    value: Any
+    number_format: str
+
+
+@dataclass
+class _SheetSample:
+    """Transient evidence. Only the header, locale and footer need cell values."""
+
+    region: dict[str, int]
+    rows: dict[int, dict[int, Any]] = field(default_factory=dict)
+    formats: dict[tuple[int, int], str] = field(default_factory=dict)
+    blank_rows: list[int] = field(default_factory=list)
+    sparse_columns: list[int] = field(default_factory=list)
+    merged: list[tuple[int, int, int, int]] = field(default_factory=list)
+    hidden_rows: list[int] = field(default_factory=list)
+    hidden_cols: list[int] = field(default_factory=list)
+    has_formulas: bool = False
+    is_empty: bool = False
+
+    def cell(self, row: int, column: int) -> _SampleCell:
+        value = self.rows.get(row, {}).get(column)
+        return _SampleCell(value, self.formats.get((row, column), "General"))
+
+    def collect(self, rows: Iterable[Sequence[Any]]) -> None:
+        """Sample Calamine rows, whose empty cells are represented by empty strings."""
+        start, end = self.region["start_row"], self.region["end_row"]
+        start_col = self.region["start_col"]
+        sample_count = min(MAX_SAMPLE_ROWS, end - start + 1)
+        filled = [0] * (self.region["end_col"] - start_col + 1)
+        blank_sample = _blank_row_sample(start, end)
+        for number, values in enumerate(rows, start):
+            if number < start + 51 or number > end - 10:
+                # Header and pivot detection need full rows. Locale detection
+                # only uses the first 21 columns of the remaining head rows.
+                cells = values[:21] if start + 20 <= number <= end - 10 else values
+                self.rows[number] = {
+                    col: val for col, val in enumerate(cells, start_col) if val != ""
+                }
+            if number < start + sample_count:
+                for offset, value in enumerate(values):
+                    if value != "":
+                        filled[offset] += 1
+            if (blank_sample is None or number in blank_sample) and all(
+                value == "" for value in values
+            ):
+                self.blank_rows.append(number)
+        self.sparse_columns = [
+            start_col + offset for offset, count in enumerate(filled) if count < sample_count * 0.1
+        ]
+
+
+def _blank_row_sample(start: int, end: int) -> set[int] | None:
+    """Check every row where missing a separator could change table selection."""
+    total = end - start + 1
+    if total <= MAX_ANALYSIS_ROWS:
+        return None
+    sample = set(range(start, start + 300))
+    sample.update(range(end - 300, end + 1))
+    for index in range(start + 300, end - 300, (total - 600) // 20):
+        sample.update(range(index - 2, index + 3))
+    return sample
 
 
 class StructureAnalyzer:
@@ -35,7 +119,7 @@ class StructureAnalyzer:
 
     def __init__(self, cache: StructureCache | None = None):
         """Initialize analyzer."""
-        self.cache = cache or get_structure_cache()
+        self.cache = cache if cache is not None else get_structure_cache()
         self.locale_detector = LocaleDetector()
 
     def analyze(
@@ -70,7 +154,7 @@ class StructureAnalyzer:
         header_patterns: list[str] | None,
     ) -> StructureInfo:
         """Analyze one sheet through a repeatable source handle."""
-        cache_variant = "\x1f".join(header_patterns or [])
+        cache_variant = repr(tuple(header_patterns)) if header_patterns else ""
         file_path = handle.path
 
         # Only use cache for file paths (not file-like objects)
@@ -79,78 +163,44 @@ class StructureAnalyzer:
             if cached:
                 return cached
 
-        with ExitStack() as resources:
-            try:
-                backend_source = resources.enter_context(handle.open_backend())
-                # Note: Cannot use read_only=True as ReadOnlyWorksheet doesn't have merged_cells
-                wb = openpyxl.load_workbook(
-                    backend_source,
-                    read_only=False,
-                    data_only=True,
-                )
-            except Exception as e:
-                raise StructureError(
-                    f"Cannot open file for analysis: {e}",
-                    sheet=sheet,
-                    detection_phase="open",
-                ) from e
-
-            # Register after the source so LIFO cleanup closes the workbook
-            # before restoring or releasing the borrowed source.
-            resources.callback(wb.close)
-
-            if sheet not in wb.sheetnames:
-                raise StructureError(
-                    f"Sheet '{sheet}' not found",
-                    sheet=sheet,
-                    detection_phase="sheet_lookup",
-                )
-
-            ws = wb[sheet]
-
-            data_region = self._detect_data_region(ws)
-            merged = self._detect_merged_cells(ws)
-            hidden_rows, hidden_cols = self._detect_hidden_content(ws)
-            header_info = self._detect_headers(ws, data_region, merged, header_patterns)
-            metadata = self._detect_metadata_rows(ws, data_region, header_info)
-            tables = self._detect_multiple_tables(ws, data_region, header_info)
-            locale_info = self.locale_detector.detect(ws, data_region)
-            blank_rows = self._detect_blank_rows(ws, data_region)
-            sparse_columns = self._detect_sparse_columns(ws, data_region)
-
-            # Collect all results that depend on the open workbook
-            suggested_skip_rows = self._suggest_skip_rows(metadata, header_info)
-            suggested_skip_footer = self._suggest_skip_footer(ws, data_region)
-
-        # Formula expressions are unavailable from the cached-value view used
-        # for structural analysis. Keep the views separate so uncached formulas
-        # cannot change data bounds, header scoring, tables, or locale evidence.
-        has_formulas = self._detect_formulas_from_source(handle, sheet, data_region)
+        sample = self._read_sample(handle, sheet)
+        data_region = sample.region
+        merged = sample.merged
+        tables = self._detect_multiple_tables(sample, header_patterns)
+        first = tables[0]
+        metadata = self._detect_metadata_rows(sample, data_region, first.header_row)
+        locale_info = self.locale_detector.detect(sample, data_region)
+        start = data_region["start_row"]
+        is_pivot = looks_like_pivot(
+            value for row in range(start, start + 20) for value in sample.rows.get(row, {}).values()
+        )
 
         result = StructureInfo(
             data_start_row=data_region["start_row"],
             data_end_row=data_region["end_row"],
             data_start_col=data_region["start_col"],
             data_end_col=data_region["end_col"],
-            header_row=header_info.get("header_row"),
-            header_rows_count=header_info.get("header_rows_count", 1),
-            header_confidence=header_info.get("confidence", 0.0),
+            header_row=first.header_row,
+            header_rows_count=int(first.header_row is not None),
+            header_confidence=first.confidence,
             metadata_rows=metadata,
             merged_ranges=merged,
-            merged_in_headers=self._check_merged_in_headers(merged, header_info),
-            merged_in_data=self._check_merged_in_data(merged, header_info),
-            hidden_rows=hidden_rows,
-            hidden_columns=hidden_cols,
+            merged_in_headers=self._check_merged_in_headers(merged, first.header_row),
+            merged_in_data=self._check_merged_in_data(merged, first.header_row),
+            hidden_rows=sample.hidden_rows,
+            hidden_columns=sample.hidden_cols,
             detected_locale=locale_info.locale,
             decimal_separator=locale_info.decimal_separator,
             thousands_separator=locale_info.thousands_separator,
             num_tables=len(tables),
             table_ranges=[self._table_to_dict(t) for t in tables],
-            blank_rows=blank_rows,
-            has_formulas=has_formulas,
-            sparse_columns=sparse_columns,
-            suggested_skip_rows=suggested_skip_rows,
-            suggested_skip_footer=suggested_skip_footer,
+            blank_rows=sample.blank_rows,
+            has_formulas=sample.has_formulas,
+            sparse_columns=sample.sparse_columns,
+            suggested_skip_rows=(first.header_row or 1) - 1,
+            suggested_skip_footer=self._suggest_skip_footer(sample, data_region),
+            is_pivot=is_pivot,
+            is_empty=sample.is_empty,
         )
 
         # Only cache for file paths
@@ -159,158 +209,292 @@ class StructureAnalyzer:
 
         return result
 
-    def _detect_data_region(self, ws: Any) -> dict[str, int]:
-        """Find the boundaries of actual data."""
-        max_row_hint = ws.max_row or 1
+    def _read_sample(self, handle: SourceHandle, sheet: str) -> _SheetSample:
+        """Read cached values independently of formula and layout metadata."""
+        with handle.open_backend() as source:
+            try:
+                with ZipFile(source) as archive:
+                    targets = worksheet_paths(archive)
+                    if sheet not in targets:
+                        raise StructureError(
+                            f"Sheet '{sheet}' not found",
+                            sheet=sheet,
+                            detection_phase="sheet_lookup",
+                        )
+                    target = targets[sheet]
+                    sparse, check_hidden = self._inspect_xml(archive, target)
+            except StructureError:
+                raise
+            except BadZipFile:
+                # Preserve the regular loader's diagnostics for unreadable files.
+                return self._openpyxl_sample(handle, sheet)
+            except Exception as exc:
+                raise StructureError(
+                    f"Cannot open file for analysis: {exc}", sheet=sheet, detection_phase="open"
+                ) from exc
+        if sparse:
+            sample = self._openpyxl_sample(handle, sheet)
+        else:
+            try:
+                sample = self._native_sample(handle, sheet)
+            except (CalamineError, ValueError, OverflowError):
+                sample = self._openpyxl_sample(handle, sheet)
 
-        scan_limit = min(MAX_ANALYSIS_ROWS, max_row_hint)
-
-        min_row, max_row = None, None
-        min_col, max_col = None, None
-        empty_row_streak = 0
-
-        for row_idx, row in enumerate(ws.iter_rows(values_only=True, max_row=scan_limit), start=1):
-            row_has_data = False
-            for col_idx, value in enumerate(row, start=1):
-                if value is not None:
-                    row_has_data = True
-                    if min_row is None:
-                        min_row = row_idx
-                    max_row = row_idx
-                    if min_col is None or col_idx < min_col:
-                        min_col = col_idx
-                    if max_col is None or col_idx > max_col:
-                        max_col = col_idx
-
-            if row_has_data:
-                empty_row_streak = 0
-            else:
-                empty_row_streak += 1
-
-            if min_row and empty_row_streak > 100:
-                break
-
-        if max_row and scan_limit < max_row_hint and empty_row_streak < 10:
-            max_row = max_row_hint
-
-        if min_row is None:
-            return {"start_row": 1, "end_row": 1, "start_col": 1, "end_col": 1}
-
-        return {
-            "start_row": min_row,
-            "end_row": max_row or 1,
-            "start_col": min_col or 1,
-            "end_col": max_col or 1,
-        }
-
-    def _detect_merged_cells(self, ws: Any) -> list[tuple[int, int, int, int]]:
-        """Detect all merged cell ranges."""
-        merged = []
-        try:
-            for merged_range in ws.merged_cells.ranges:
-                merged.append(
-                    (
-                        merged_range.min_row,
-                        merged_range.min_col,
-                        merged_range.max_row,
-                        merged_range.max_col,
+        # Borrow the source separately for layout so the backend can close
+        # before we inspect XML, even when the decoded cells will be reused.
+        with handle.open_backend() as source:
+            try:
+                with ZipFile(source) as archive:
+                    read_xml_part(
+                        archive,
+                        target,
+                        lambda xml: self._read_layout(xml, sample, archive, check_hidden),
                     )
+            except Exception as exc:
+                raise StructureError(
+                    f"Cannot read worksheet layout: {exc}", sheet=sheet, detection_phase="layout"
+                ) from exc
+
+        return sample
+
+    def _inspect_xml(self, archive: ZipFile, target: str) -> tuple[bool, bool]:
+        """Check sparse dimensions and whether visibility can change beyond the sample."""
+        size = archive.getinfo(target).file_size
+        with archive.open(target) as xml:
+            for _, node in iterparse(xml, events=("start",)):
+                if node.tag == f"{{{SHEET_MAIN_NS}}}dimension":
+                    left, top, right, bottom = range_boundaries(node.get("ref"))
+                    # Calamine allocates a dense native rectangle. If the XML has
+                    # fewer bytes than that rectangle has cells, use sparse records.
+                    if (right - left + 1) * (bottom - top + 1) > size:
+                        return True, True
+                    break
+                if node.tag == f"{{{SHEET_MAIN_NS}}}sheetData":
+                    # Without dimensions, a small sparse XML file may still
+                    # span the whole grid. Stream its physical cells directly.
+                    if size <= 65536:
+                        return True, True
+                    break
+
+        # Include the last physical row even when a producer omitted or
+        # underreported its dimension. A bound by column-letter count avoids
+        # converting every cell address in Python. False positives select
+        # streaming analysis, which checks the exact physical coordinates.
+        height, width = 0, 26
+        hidden = False
+        with archive.open(target) as xml:
+            carry = b""
+            while block := xml.read(131072):
+                if b"\0" in block:
+                    return True, True
+                chunk = carry + block
+                carry = chunk[-32:]
+                hidden |= b"hidden" in chunk
+                height = max(height, max(map(int, _ROW_INDEX.findall(chunk)), default=0))
+                if width == 26 and _WIDE_COLUMN.search(chunk):
+                    width = 26 + 26**2
+                if width < MAX_COLUMN and _VERY_WIDE_COLUMN.search(chunk):
+                    width = MAX_COLUMN
+                if height * width > size:
+                    return True, True
+        return height == 0, hidden
+
+    def _native_sample(self, handle: SourceHandle, sheet: str) -> _SheetSample:
+        with calamine_sheet(handle, sheet, analyzing=True) as ws:
+            merged = [
+                (r1 + 1, c1 + 1, r2 + 1, c2 + 1)
+                for (r1, c1), (r2, c2) in (ws.merged_cell_ranges or ())
+            ]
+            if ws.start is None or ws.end is None:
+                return _SheetSample(
+                    {"start_row": 1, "end_row": 1, "start_col": 1, "end_col": 1},
+                    is_empty=True,
+                    blank_rows=[1],
+                    sparse_columns=[1],
+                    merged=merged,
                 )
-        except Exception:
-            # Silently fail if worksheet doesn't support merged cells
-            pass
-        return merged
+            sample = _SheetSample(
+                {
+                    "start_row": ws.start[0] + 1,
+                    "end_row": ws.end[0] + 1,
+                    "start_col": ws.start[1] + 1,
+                    "end_col": ws.end[1] + 1,
+                },
+                merged=merged,
+            )
+            # Calamine's iterator preserves leading empty rows, but omits
+            # leading empty columns.
+            sample.collect(islice(ws.iter_rows(), ws.start[0], None))
+            return sample
 
-    def _detect_hidden_content(self, ws: Any) -> tuple[list[int], list[int]]:
-        """Detect hidden rows and columns."""
-        hidden_rows = []
-        hidden_cols = []
+    def _openpyxl_sample(self, handle: SourceHandle, sheet: str) -> _SheetSample:
+        """Read sparse records and files the native reader cannot open."""
+        with ExitStack() as resources:
+            try:
+                source = resources.enter_context(handle.open_backend())
+                workbook = openpyxl.load_workbook(
+                    source, read_only=True, data_only=True, keep_links=False
+                )
+            except Exception as exc:
+                raise StructureError(
+                    f"Cannot open file for analysis: {exc}", sheet=sheet, detection_phase="open"
+                ) from exc
+            resources.callback(workbook.close)
+            if sheet not in workbook.sheetnames:
+                raise StructureError(
+                    f"Sheet '{sheet}' not found", sheet=sheet, detection_phase="sheet_lookup"
+                )
+            return self._detect_data_region(workbook[sheet])
 
-        try:
-            for row_idx, dim in ws.row_dimensions.items():
-                if dim.hidden:
-                    hidden_rows.append(row_idx)
+    def _detect_data_region(self, ws: Any) -> _SheetSample:
+        """Sample the physical cells only, even on a very wide sparse sheet."""
+        region = {"start_row": 1, "end_row": 1, "start_col": 1, "end_col": 1}
+        sample = _SheetSample(region, is_empty=True)
+        tail: deque[tuple[int, dict[int, Any]]] = deque(maxlen=10)
+        counts: Counter[int] = Counter()
+        occupied: set[int] = set()
+        with worksheet_parser(ws) as parser:
+            for number, cells in parser.parse():
+                values = {c["column"]: c["value"] for c in cells if c["value"] is not None}
+                if not values:
+                    continue
+                if sample.is_empty:
+                    region["start_row"] = number
+                    region["start_col"] = min(values)
+                    sample.is_empty = False
+                region["end_row"] = number
+                region["start_col"] = min(region["start_col"], min(values))
+                region["end_col"] = max(region["end_col"], max(values))
+                occupied.add(number)
+                if number < region["start_row"] + MAX_SAMPLE_ROWS:
+                    counts.update(values.keys())
+                if number < region["start_row"] + 51:
+                    sample.rows[number] = values
+                tail.append((number, values))
+            sample.merged = merged_ranges(parser)
+        sample.rows.update(tail)
+        start, end = region["start_row"], region["end_row"]
+        blanks = _blank_row_sample(start, end) or set(range(start, end + 1))
+        sample.blank_rows = sorted(blanks - occupied)
+        threshold = min(MAX_SAMPLE_ROWS, end - start + 1) * 0.1
+        sample.sparse_columns = [
+            col
+            for col in range(region["start_col"], region["end_col"] + 1)
+            if counts[col] < threshold
+        ]
+        return sample
 
-            for col_key, dim in ws.column_dimensions.items():
-                if dim.hidden:
-                    from openpyxl.utils import column_index_from_string
+    def _read_layout(
+        self, xml: Any, sample: _SheetSample, archive: ZipFile, check_hidden: bool
+    ) -> None:
+        """Read visibility, formula markers and number styles without loading cell values."""
+        start, end = sample.region["start_row"], sample.region["end_row"]
+        left, right = sample.region["start_col"], sample.region["end_col"]
+        sample_end = min(end, start + 50)
+        row = col = 0
+        styles: dict[tuple[int, int], int] = {}
+        hidden_cols: set[int] = set()
+        hidden_rows: list[int] = []
+        ns = SHEET_MAIN_NS + "}"
+        row_tag, col_tag, cell_tag, formula_tag = (ns + tag for tag in ("row", "col", "c", "f"))
 
-                    hidden_cols.append(column_index_from_string(col_key))
-        except Exception:
-            pass
+        def start_element(tag: str, attrs: dict[str, str]) -> None:
+            nonlocal row, col
+            if tag == row_tag:
+                row = int(float(attrs["r"])) if "r" in attrs else row + 1
+                col = 0
+                if attrs.get("hidden") in {"1", "true", "True"}:
+                    hidden_rows.append(row)
+            elif tag == col_tag and attrs.get("hidden") in {"1", "true", "True"}:
+                hidden_cols.update(range(int(attrs["min"]), min(int(attrs["max"]), MAX_COLUMN) + 1))
+            elif start <= row <= sample_end:
+                if tag == cell_tag:
+                    col = coordinate_to_tuple(attrs["r"])[1] if "r" in attrs else col + 1
+                    if left <= col <= left + 20 and "s" in attrs:
+                        styles[row, col] = int(attrs["s"])
+                elif (
+                    tag == formula_tag and row < start + 50 and left <= col <= min(right, left + 9)
+                ):
+                    sample.has_formulas = True
 
-        return sorted(hidden_rows), sorted(hidden_cols)
+        parser = expat.ParserCreate(namespace_separator="}")
+        parser.StartElementHandler = start_element
+        if check_hidden:
+            parser.ParseFile(xml)
+        else:
+            while row <= sample_end and (block := xml.read(16384)):
+                parser.Parse(block, False)
+        sample.hidden_rows = hidden_rows
+        sample.hidden_cols = sorted(hidden_cols)
+        if styles:
+            workbook = openpyxl.Workbook(write_only=True)
+            apply_stylesheet(archive, workbook)
+            ws = workbook.create_sheet()
+            for (row, col), index in styles.items():
+                cell = ReadOnlyCell(ws, row, col, value=None, style_id=index)
+                sample.formats[row, col] = cell.number_format
 
     def _detect_headers(
         self,
-        ws: Any,
-        data_region: dict[str, int],
-        merged_ranges: list[tuple[int, int, int, int]],
+        ws: _SheetSample,
+        table: TableInfo,
+        merged_rows: set[int],
         header_patterns: list[str] | None = None,
-    ) -> dict[str, Any]:
-        """Detect header row(s) with confidence scoring."""
-        import re
+    ) -> tuple[int | None, float]:
+        """Detect the physical header row and confidence for one table."""
+        start_row = table.start_row
+        end_row = min(start_row + 15, table.end_row)
+        total_cols = table.column_count
+        if start_row != ws.region["start_row"] or table.end_row != ws.region["end_row"]:
+            # Separate tables can have different widths. Base coverage on
+            # this table's sampled rows while preserving the selection bounds.
+            total_cols = max(len(ws.rows.get(row, {})) for row in range(start_row, end_row + 1))
 
-        start_row = data_region["start_row"]
-        end_row = min(start_row + 15, data_region["end_row"])
-        start_col = data_region["start_col"]
-        end_col = data_region["end_col"]
-        total_cols = end_col - start_col + 1
-
+        first_confidence = 0.0
         best_header_row = None
         best_confidence = 0.0
         best_underscore_count = 0
 
         for row_idx in range(start_row, end_row + 1):
-            row_values = []
-            for col_idx in range(start_col, end_col + 1):
-                try:
-                    cell = ws.cell(row_idx, col_idx)
-                    row_values.append(cell.value)
-                except Exception:
-                    row_values.append(None)
-
-            non_empty = [v for v in row_values if v is not None]
+            non_empty = list(ws.rows.get(row_idx, {}).values())
 
             if not non_empty:
                 continue
 
-            all_strings = all(isinstance(v, str) for v in non_empty)
-
-            if not all_strings:
+            if not all(isinstance(v, str) for v in non_empty):
                 continue
 
-            # Calculate column coverage (what % of columns are filled)
-            coverage = len(non_empty) / total_cols if total_cols > 0 else 0
-
-            # Sparse rows (1-2 cells) are likely metadata, not headers
-            # Penalize heavily if coverage is very low
+            coverage = len(non_empty) / total_cols
             if coverage < 0.3 and len(non_empty) <= 2:
-                continue  # Skip metadata-like rows entirely
+                continue
+
+            pattern_matches = 0
+            if header_patterns:
+                row_text = " ".join(non_empty)
+                pattern_matches = sum(
+                    1 for pattern in header_patterns if re.search(pattern, row_text, re.IGNORECASE)
+                )
+
+            # A single title can outscore a two-column header, especially if
+            # merged. Look past other titles and blanks to the first full row.
+            if len(non_empty) == 1 and total_cols > 1 and not pattern_matches:
+                for number in range(row_idx + 1, end_row + 1):
+                    following = ws.rows.get(number, {})
+                    if len(following) > 1:
+                        break
+                else:
+                    following = {}
+                if following and all(isinstance(v, str) for v in following.values()):
+                    continue
 
             # Check for numbers in rows below (look ahead up to 3 rows)
-            has_numbers_below = False
-            for look_ahead in range(1, 4):
-                check_row = row_idx + look_ahead
-                if check_row > data_region["end_row"]:
-                    break
-                for col_idx in range(start_col, end_col + 1):
-                    try:
-                        cell = ws.cell(check_row, col_idx)
-                        if isinstance(cell.value, (int, float)):
-                            has_numbers_below = True
-                            break
-                    except Exception:
-                        pass
-                if has_numbers_below:
-                    break
+            has_numbers_below = any(
+                isinstance(value, (int, float))
+                for number in range(row_idx + 1, min(row_idx + 4, table.end_row + 1))
+                for value in ws.rows.get(number, {}).values()
+            )
 
-            # Base confidence
-            confidence = 0.3
-
-            # Boost for all strings
-            if all_strings:
-                confidence += 0.1
+            confidence = 0.4
 
             # Boost for good column coverage
             if coverage >= 0.5:
@@ -339,298 +523,106 @@ class StructureAnalyzer:
                 confidence += min(0.2, header_ratio * 0.3)
 
             # Boost for merged cells in header
-            has_merged = any(mr[0] == row_idx for mr in merged_ranges)
-            if has_merged:
+            if row_idx in merged_rows:
                 confidence += 0.05
 
-            # Pattern matching boost
-            if header_patterns:
-                row_text = " ".join(str(v) for v in row_values if v is not None).lower()
-                pattern_matches = sum(
-                    1 for pattern in header_patterns if re.search(pattern, row_text, re.IGNORECASE)
-                )
-                if pattern_matches > 0:
-                    confidence += min(0.15, 0.05 * pattern_matches)
+            confidence += min(0.15, 0.05 * pattern_matches)
 
             # Tiebreaker for multi-row headers: actual column-name rows
             # typically contain underscores (snake_case) while sub-category
             # rows ("Timing", "Identifiers") don't.
             underscore_count = sum(1 for v in non_empty if "_" in str(v))
 
+            if row_idx == start_row:
+                first_confidence = confidence
             if confidence > best_confidence or (
                 confidence == best_confidence and underscore_count > best_underscore_count
             ):
+                # Do not discard a block of records to promote its last
+                # label to a header. A merged heading spans its full width.
+                if (
+                    row_idx == table.end_row
+                    and row_idx > start_row
+                    and not pattern_matches
+                    and (
+                        any(
+                            len(ws.rows.get(n, {})) >= len(non_empty)
+                            for n in range(start_row, row_idx)
+                        )
+                        or any(
+                            start_row <= top < row_idx and right - left + 1 >= len(non_empty)
+                            for top, left, _, right in ws.merged
+                        )
+                    )
+                ):
+                    # If all the rows look like labels, arbitrary text in the
+                    # middle is no stronger evidence than the final label. Keep
+                    # the first complete row unless a caller supplied a pattern.
+                    first = ws.rows.get(start_row, {})
+                    if (
+                        not header_patterns
+                        and len(first) >= len(non_empty)
+                        and all(
+                            isinstance(v, str)
+                            for n in range(start_row, row_idx)
+                            for v in ws.rows.get(n, {}).values()
+                        )
+                    ):
+                        return start_row, min(1.0, first_confidence)
+                    continue
+
                 best_confidence = confidence
                 best_header_row = row_idx
                 best_underscore_count = underscore_count
 
-        if best_header_row is not None:
-            return {
-                "header_row": best_header_row,
-                "header_rows_count": 1,
-                "confidence": best_confidence,
-            }
-
-        return {
-            "header_row": None,
-            "header_rows_count": 0,
-            "confidence": 0.0,
-        }
+        return best_header_row, min(1.0, best_confidence)
 
     def _detect_metadata_rows(
         self,
-        ws: Any,
+        ws: _SheetSample,
         data_region: dict[str, int],
-        header_info: dict[str, Any],
+        header_row: int | None,
     ) -> list[int]:
         """Detect metadata/title rows before the header."""
         metadata_rows = []
-        header_row = header_info.get("header_row") or data_region["start_row"]
+        header_row = header_row or data_region["start_row"]
 
         for row_idx in range(data_region["start_row"], header_row):
-            row_values = []
-            for col_idx in range(data_region["start_col"], data_region["end_col"] + 1):
-                try:
-                    cell = ws.cell(row_idx, col_idx)
-                    row_values.append(cell.value)
-                except Exception:
-                    pass
-
-            non_empty = [v for v in row_values if v is not None]
-
-            if 1 <= len(non_empty) <= 2:
+            if 1 <= len(ws.rows.get(row_idx, {})) <= 2:
                 metadata_rows.append(row_idx)
 
         return metadata_rows
 
     def _detect_multiple_tables(
-        self,
-        ws: Any,
-        data_region: dict[str, int],
-        header_info: dict[str, Any],
+        self, ws: _SheetSample, header_patterns: list[str] | None
     ) -> list[TableInfo]:
-        """Detect multiple tables separated by blank rows."""
-        total_rows = data_region["end_row"] - data_region["start_row"] + 1
-
-        if total_rows > MAX_ANALYSIS_ROWS:
-            return [
-                TableInfo(
-                    start_row=data_region["start_row"],
-                    end_row=data_region["end_row"],
-                    start_col=data_region["start_col"],
-                    end_col=data_region["end_col"],
-                    has_header=header_info.get("header_row") is not None,
-                    header_row=header_info.get("header_row"),
-                    confidence=header_info.get("confidence", 1.0),
-                )
-            ]
-
-        blank_rows = self._detect_blank_rows(ws, data_region)
-
-        if not blank_rows:
-            return [
-                TableInfo(
-                    start_row=data_region["start_row"],
-                    end_row=data_region["end_row"],
-                    start_col=data_region["start_col"],
-                    end_col=data_region["end_col"],
-                    has_header=header_info.get("header_row") is not None,
-                    header_row=header_info.get("header_row"),
-                    confidence=header_info.get("confidence", 1.0),
-                )
-            ]
-
-        groups = self._group_consecutive(blank_rows)
-
-        separators = [g for g in groups if len(g) >= 2]
-
-        if not separators:
-            return [
-                TableInfo(
-                    start_row=data_region["start_row"],
-                    end_row=data_region["end_row"],
-                    start_col=data_region["start_col"],
-                    end_col=data_region["end_col"],
-                    has_header=header_info.get("header_row") is not None,
-                    header_row=header_info.get("header_row"),
-                )
-            ]
+        """Score headers independently inside each pair of blank-row separators."""
+        region = ws.region
+        start, end = region["start_row"], region["end_row"]
+        separators = []
+        if end - start + 1 <= MAX_ANALYSIS_ROWS:
+            separators = [g for g in self._group_consecutive(ws.blank_rows) if len(g) >= 2]
 
         tables = []
-        prev_end = data_region["start_row"] - 1
-
-        for sep_group in separators:
-            sep_start = min(sep_group)
-
-            if sep_start > prev_end + 1:
-                tables.append(
-                    TableInfo(
-                        start_row=prev_end + 1,
-                        end_row=sep_start - 1,
-                        start_col=data_region["start_col"],
-                        end_col=data_region["end_col"],
+        merged_rows = {top for top, _, _, _ in ws.merged if top in ws.rows}
+        for gap in [*separators, [end + 1]]:
+            if start < gap[0]:
+                table = TableInfo(
+                    start_row=start,
+                    end_row=gap[0] - 1,
+                    start_col=region["start_col"],
+                    end_col=region["end_col"],
+                )
+                # Unseen starts retain the default first-row behavior. Never
+                # infer a later table's header from a prior table or tail data.
+                if start in ws.rows or ws.is_empty:
+                    table.header_row, table.confidence = self._detect_headers(
+                        ws, table, merged_rows, header_patterns
                     )
-                )
-
-            prev_end = max(sep_group)
-
-        if prev_end < data_region["end_row"]:
-            tables.append(
-                TableInfo(
-                    start_row=prev_end + 1,
-                    end_row=data_region["end_row"],
-                    start_col=data_region["start_col"],
-                    end_col=data_region["end_col"],
-                )
-            )
-
+                    table.has_header = table.header_row is not None
+                tables.append(table)
+            start = gap[-1] + 1
         return tables
-
-    def _detect_blank_rows(self, ws: Any, data_region: dict[str, int]) -> list[int]:
-        """Find blank rows within data region."""
-        total_rows = data_region["end_row"] - data_region["start_row"] + 1
-
-        if total_rows > MAX_SAMPLE_ROWS:
-            return self._detect_blank_rows_sampled(ws, data_region)
-
-        blank_rows = []
-
-        for row_idx, row in enumerate(
-            ws.iter_rows(
-                min_row=data_region["start_row"],
-                max_row=data_region["end_row"],
-                min_col=data_region["start_col"],
-                max_col=data_region["end_col"],
-                values_only=True,
-            ),
-            start=data_region["start_row"],
-        ):
-            if all(v is None for v in row):
-                blank_rows.append(row_idx)
-
-        return blank_rows
-
-    def _detect_blank_rows_sampled(self, ws: Any, data_region: dict[str, int]) -> list[int]:
-        """Sample-based blank row detection for large files."""
-        start = data_region["start_row"]
-        end = data_region["end_row"]
-
-        sample_rows: list[int] = []
-        # Sample first and last 300 rows
-        sample_rows.extend(range(start, min(start + 300, end + 1)))
-        sample_rows.extend(range(max(start, end - 300), end + 1))
-        # Also sample evenly throughout the middle to catch separators
-        total = end - start + 1
-        if total > 600:
-            step = max(1, (total - 600) // 20)
-            sample_rows.extend(range(start + 300, end - 300, step))
-            # For each sampled point, also check a few rows around it
-            # to detect multi-row blank separators
-            extra = []
-            for r in range(start + 300, end - 300, step):
-                for offset in range(-2, 3):
-                    candidate = r + offset
-                    if start <= candidate <= end:
-                        extra.append(candidate)
-            sample_rows.extend(extra)
-
-        blank_rows = []
-        for row_idx in sorted(set(sample_rows)):
-            row = next(
-                ws.iter_rows(
-                    min_row=row_idx,
-                    max_row=row_idx,
-                    min_col=data_region["start_col"],
-                    max_col=data_region["end_col"],
-                    values_only=True,
-                )
-            )
-
-            if all(v is None for v in row):
-                blank_rows.append(row_idx)
-
-        return blank_rows
-
-    def _detect_formulas_from_source(
-        self,
-        source: SourceHandle,
-        sheet: str,
-        data_region: dict[str, int],
-    ) -> bool:
-        """Check formulas in a separate expression-preserving workbook view."""
-        # Keep the source context outside the best-effort parser boundary:
-        # parser failures mean "formula evidence unavailable", while a cursor
-        # restoration failure is an ownership-contract error and must escape.
-        with source.open_backend() as backend_source:
-            try:
-                workbook = openpyxl.load_workbook(
-                    backend_source,
-                    read_only=True,
-                    data_only=False,
-                )
-            except Exception:
-                return False
-
-            try:
-                worksheet = workbook[sheet]
-
-                total_rows = data_region["end_row"] - data_region["start_row"] + 1
-                sample_rows = min(50, total_rows)
-                sample_cols = min(
-                    10,
-                    data_region["end_col"] - data_region["start_col"] + 1,
-                )
-
-                for row in worksheet.iter_rows(
-                    min_row=data_region["start_row"],
-                    max_row=data_region["start_row"] + sample_rows - 1,
-                    min_col=data_region["start_col"],
-                    max_col=data_region["start_col"] + sample_cols - 1,
-                    values_only=False,
-                ):
-                    for cell in row:
-                        try:
-                            if cell.data_type == "f":
-                                return True
-                        except (AttributeError, IndexError, TypeError, ValueError):
-                            continue
-                return False
-            except Exception:
-                return False
-            finally:
-                try:
-                    workbook.close()
-                except Exception:
-                    pass
-
-    def _detect_sparse_columns(self, ws: Any, data_region: dict[str, int]) -> list[int]:
-        """Identify columns that are >90% empty within the data region."""
-        total_rows = data_region["end_row"] - data_region["start_row"] + 1
-        if total_rows == 0:
-            return []
-
-        sample_limit = min(MAX_SAMPLE_ROWS, total_rows)
-        num_cols = data_region["end_col"] - data_region["start_col"] + 1
-        filled = [0] * num_cols
-
-        for row in ws.iter_rows(
-            min_row=data_region["start_row"],
-            max_row=data_region["start_row"] + sample_limit - 1,
-            min_col=data_region["start_col"],
-            max_col=data_region["end_col"],
-            values_only=True,
-        ):
-            for col_offset, value in enumerate(row):
-                if value is not None:
-                    filled[col_offset] += 1
-
-        threshold = sample_limit * 0.1  # >90% empty means <10% filled
-        sparse = []
-        for col_offset, count in enumerate(filled):
-            if count < threshold:
-                sparse.append(data_region["start_col"] + col_offset)
-
-        return sparse
 
     def _group_consecutive(self, numbers: list[int]) -> list[list[int]]:
         """Group consecutive numbers."""
@@ -653,10 +645,9 @@ class StructureAnalyzer:
     def _check_merged_in_headers(
         self,
         merged_ranges: list,
-        header_info: dict,
+        header_row: int | None,
     ) -> bool:
         """Check if any merged cells are in header rows."""
-        header_row = header_info.get("header_row")
         if header_row is None:
             return False
 
@@ -665,12 +656,10 @@ class StructureAnalyzer:
     def _check_merged_in_data(
         self,
         merged_ranges: list,
-        header_info: dict,
+        header_row: int | None,
     ) -> bool:
         """Check if any merged cells are in data rows."""
-        header_row = header_info.get("header_row") or 0
-
-        return any(mr[0] > header_row for mr in merged_ranges)
+        return any(mr[0] > (header_row or 0) for mr in merged_ranges)
 
     def _table_to_dict(self, table: TableInfo) -> dict:
         """Convert TableInfo to dictionary."""
@@ -684,13 +673,7 @@ class StructureAnalyzer:
             "confidence": table.confidence,
         }
 
-    def _suggest_skip_rows(self, metadata_rows: list[int], header_info: dict) -> int:
-        """Suggest number of rows to skip."""
-        if metadata_rows:
-            return len(metadata_rows)
-        return 0
-
-    def _suggest_skip_footer(self, ws: Any, data_region: dict[str, int]) -> int:
+    def _suggest_skip_footer(self, ws: _SheetSample, data_region: dict[str, int]) -> int:
         """Suggest number of footer rows to skip.
 
         Only strips rows that are clearly footer metadata (attribution, notes,
@@ -715,14 +698,7 @@ class StructureAnalyzer:
         blank_streak = 0
 
         for row_idx in range(data_region["end_row"], max(1, data_region["end_row"] - 10), -1):
-            row_values = []
-            for col_idx in range(data_region["start_col"], data_region["end_col"] + 1):
-                try:
-                    cell = ws.cell(row_idx, col_idx)
-                    if cell.value is not None:
-                        row_values.append(str(cell.value))
-                except Exception:
-                    pass
+            row_values = [str(v) for v in ws.rows.get(row_idx, {}).values()]
 
             if not row_values:
                 blank_streak += 1

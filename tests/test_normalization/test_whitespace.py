@@ -49,7 +49,7 @@ class TestWhitespaceNormalizer:
 
         result = normalizer.normalize(df)
 
-        assert result["number"].iloc[0] == 123
+        pd.testing.assert_frame_equal(result, df)
 
     def test_empty_strings(self):
         """Test handling empty strings."""

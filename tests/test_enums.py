@@ -11,6 +11,8 @@ from messy_xlsx.enums import (
 )
 from messy_xlsx.models import CellValue, FormatInfo, SheetConfig
 
+pytestmark = pytest.mark.contract
+
 
 class TestStrEnumBackwardCompat:
     """Ensure StrEnum values compare equal to their raw string counterparts."""

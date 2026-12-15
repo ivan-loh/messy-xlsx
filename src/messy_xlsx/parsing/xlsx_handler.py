@@ -1,19 +1,25 @@
-"""XLSX/XLSM file handler using fastexcel with openpyxl fallback."""
+"""Read XLSX/XLSM values with calamine, streaming openpyxl for advanced features."""
 
 # ============================================================================
 # Imports
 # ============================================================================
 
 import logging
+from collections.abc import Collection
 from contextlib import ExitStack, closing
+from datetime import date, datetime
+from itertools import compress, islice
 from typing import Any
 
-import fastexcel
-import numpy as np
 import openpyxl
 import pandas as pd
+from openpyxl.utils import range_boundaries
+from openpyxl.xml.constants import MAX_COLUMN, MAX_ROW
+from python_calamine import CalamineError, CalamineSheet
+from python_calamine import load_workbook as load_calamine_workbook
 
 from messy_xlsx._source import SourceHandle
+from messy_xlsx._worksheet import calamine_sheet, hidden_dimensions, merged_ranges, worksheet_parser
 from messy_xlsx.exceptions import FileError, FormatError
 from messy_xlsx.parsing.base_handler import (
     FileSource,
@@ -22,22 +28,6 @@ from messy_xlsx.parsing.base_handler import (
 )
 
 logger = logging.getLogger(__name__)
-
-# ============================================================================
-# Constants
-# ============================================================================
-
-EXCEL_ERRORS = {
-    "#DIV/0!",
-    "#N/A",
-    "#NAME?",
-    "#NULL!",
-    "#NUM!",
-    "#REF!",
-    "#VALUE!",
-    "#GETTING_DATA",
-}
-
 
 # ============================================================================
 # Core
@@ -61,75 +51,100 @@ class XLSXHandler(FormatHandler):
         """Parse XLSX/XLSM file to DataFrame."""
         source = SourceHandle.coerce(file_source)
         try:
-            needs_openpyxl = (
-                options.merge_strategy != "skip"
-                or options.ignore_hidden
-                or options.cell_range
-                or not options.data_only
-            )
-
-            if needs_openpyxl:
-                return self._parse_openpyxl(source, sheet, options)
-            return self._parse_fastexcel(source, sheet, options)
+            can_filter = not options.ignore_hidden or options._hidden_dimensions is not None
+            if options.data_only and can_filter and not options.cell_range:
+                try:
+                    rows = self._read_cached_values(source, sheet, options)
+                except OSError:
+                    if source.is_stream:
+                        raise
+                except (CalamineError, ValueError, OverflowError) as exc:
+                    logger.debug("Retrying XLSX read with openpyxl: %s", exc)
+                else:
+                    return self._to_frame(rows, options, native=True)
+            return self._parse_openpyxl(source, sheet, options)
         finally:
             if source is not file_source:
                 source.close()
 
-    # -------------------------------------------------------------------------
-    # Fastexcel (fast path)
-    # -------------------------------------------------------------------------
-
-    def _parse_fastexcel(
+    def _read_cached_values(
         self,
         source: SourceHandle,
         sheet: str | None,
         options: ParseOptions,
-    ) -> pd.DataFrame:
-        """Fast path using fastexcel."""
-        file_desc = source.description
+    ) -> list[list[Any]]:
+        """Keep per-cell types, including mixed columns and leading-zero text IDs."""
+        hidden = options._hidden_dimensions if options.ignore_hidden else None
+        with calamine_sheet(source, sheet) as ws:
+            limit = MAX_ROW
+            if options.max_rows is not None:
+                limit = max(
+                    1,
+                    options.skip_rows
+                    + options.header_rows
+                    + options.max_rows
+                    + options.skip_footer,
+                )
+                if hidden is not None:
+                    # The output limit counts visible rows. Hidden rows can
+                    # occur before the header or anywhere within the window.
+                    limit = min(MAX_ROW, limit + len(hidden[0]))
+            rows = self._native_rows(ws, limit)
+            merged = [
+                (r1 + 1, c1 + 1, min(r2 + 1, limit), c2 + 1)
+                for (r1, c1), (r2, c2) in ws.merged_cell_ranges or []
+                if r1 < limit
+            ]
 
-        try:
-            content = source.path if source.path is not None else source.read_bytes()
-            excel_file = fastexcel.read_excel(content)
-        except PermissionError as e:
-            raise FileError(
-                f"Permission denied: {file_desc}", file_path=file_desc, operation="open"
-            ) from e
-        except Exception as e:
-            raise FormatError(f"Cannot open Excel file: {e}", file_path=file_desc) from e
+        if merged:
+            self._apply_merges(rows, merged, options.merge_strategy)
+        if hidden is not None:
+            rows = self._visible_rows(rows, *hidden)
+        self._clean_cached_values(rows, options)
+        return rows
 
-        try:
-            sheet_idx = self._resolve_sheet_index(excel_file, sheet, file_desc)
+    @staticmethod
+    def _native_rows(ws: CalamineSheet, limit: int) -> list[list[Any]]:
+        """Preserve physical offsets without copying the entire native range."""
+        start, end = ws.start, ws.end
+        if start is None or end is None:
+            return []
+        leading_rows, leading_cols = start
+        if end[0] >= limit:
+            # The iterator includes leading rows, but omits leading columns.
+            padding = [None] * leading_cols
+            return [padding + row for row in islice(ws.iter_rows(), limit)]
 
-            df = excel_file.load_sheet(
-                sheet_idx,
-                skip_rows=options.skip_rows,
-                header_row=None,
-            ).to_pandas()
+        # skip_empty_area=False rebuilds the Rust rectangle for non-A1 data.
+        # Pad the existing Python rows instead, before expanding any merges.
+        rows: list[list[Any]] = ws.to_python()
+        if leading_cols:
+            padding = [None] * leading_cols
+            for row in rows:
+                row[:0] = padding
+        if leading_rows:
+            rows[:0] = [[None] * (end[1] + 1) for _ in range(leading_rows)]
+        return rows
 
-            if df.empty:
-                return pd.DataFrame()
-
-            df = self._apply_options(df, options)
-            return self._clean_excel_data(df, options)
-
-        except FormatError:
-            raise
-        except Exception as e:
-            raise FormatError(f"Error reading Excel file: {e}", file_path=file_desc) from e
-
-    def _resolve_sheet_index(self, excel_file: Any, sheet: str | None, file_desc: str) -> int:
-        if not sheet:
-            return 0
-        if sheet not in excel_file.sheet_names:
-            raise FormatError(
-                f"Sheet '{sheet}' not found", file_path=file_desc, detected_format="xlsx"
-            )
-        return int(excel_file.sheet_names.index(sheet))
-
-    # -------------------------------------------------------------------------
-    # Openpyxl (fallback for advanced features)
-    # -------------------------------------------------------------------------
+    @staticmethod
+    def _clean_cached_values(rows: list[list[Any]], options: ParseOptions) -> None:
+        """Unwrap calamine's empty strings, dates and numeric doubles in one pass."""
+        # Calamine already emits an empty value for typed Excel errors.
+        # A literal text cell containing an error code is still text.
+        na_values = set(options.na_values or [])
+        data_start = options.skip_rows + options.header_rows
+        for idx, row in enumerate(rows):
+            for col, value in enumerate(row):
+                if isinstance(value, str):
+                    if not value or (idx >= data_start and value in na_values):
+                        row[col] = None
+                elif isinstance(value, float) and value.is_integer():
+                    if abs(value) >= 2**53:
+                        # A numeric XML integer may have lost precision in f64.
+                        raise ValueError("Integer outside exact binary64 range")
+                    row[col] = int(value)
+                elif isinstance(value, date) and not isinstance(value, datetime):
+                    row[col] = datetime.combine(value, datetime.min.time())
 
     def _parse_openpyxl(
         self,
@@ -138,7 +153,6 @@ class XLSXHandler(FormatHandler):
         options: ParseOptions,
     ) -> pd.DataFrame:
         """Fallback path using openpyxl for advanced features."""
-        read_only = options.merge_strategy == "skip" and not options.ignore_hidden
         file_desc = source.description
 
         with ExitStack() as stack:
@@ -146,7 +160,7 @@ class XLSXHandler(FormatHandler):
                 backend_source = stack.enter_context(source.open_backend())
                 wb = openpyxl.load_workbook(
                     backend_source,
-                    read_only=read_only,
+                    read_only=True,
                     data_only=options.data_only,
                     keep_links=False,
                 )
@@ -162,20 +176,9 @@ class XLSXHandler(FormatHandler):
             stack.callback(wb.close)
             ws = self._resolve_worksheet(wb, sheet, file_desc)
 
-            if options.merge_strategy != "skip" and not read_only:
-                self._handle_merged_cells(ws, options.merge_strategy)
-
             data = self._read_worksheet(ws, options)
-            if not data:
-                return pd.DataFrame()
 
-            df = pd.DataFrame(data)
-
-            if options.skip_rows > 0 and not options.cell_range:
-                df = df.iloc[options.skip_rows :]
-
-            df = self._apply_options(df, options)
-            return self._clean_excel_data(df, options)
+        return self._to_frame(data, options)
 
     def _resolve_worksheet(self, wb: Any, sheet: str | None, file_desc: str) -> Any:
         if not sheet:
@@ -187,97 +190,211 @@ class XLSXHandler(FormatHandler):
         return wb[sheet]
 
     def _read_worksheet(self, ws: Any, options: ParseOptions) -> list[list[Any]]:
-        """Read worksheet data using openpyxl."""
-        if options.cell_range:
-            return self._read_cell_range(ws, options.cell_range)
-        return self._read_full_sheet(ws, options.ignore_hidden)
+        """Read only the requested sheet, including visibility and merge metadata."""
+        left, top, right, bottom = self._bounds(options.cell_range)
+        with worksheet_parser(ws) as parser:
+            rows = self._read_rows(parser, left, top, right, bottom)
+            merged = merged_ranges(parser)
 
-    def _read_cell_range(self, ws: Any, cell_range: str) -> list[list[Any]]:
+        if options.cell_range and merged:
+            merged = self._clip_merges(
+                ws, merged, rows, (left, top, right, bottom), options.merge_strategy
+            )
+        if merged:
+            self._apply_merges(rows, merged, options.merge_strategy)
+        if options.ignore_hidden:
+            rows = self._visible_rows(rows, *hidden_dimensions(parser), top=top, left=left)
+        return rows
+
+    @staticmethod
+    def _visible_rows(
+        rows: list[list[Any]],
+        hidden_rows: Collection[int],
+        hidden_cols: Collection[int],
+        *,
+        top: int = 1,
+        left: int = 1,
+    ) -> list[list[Any]]:
+        """Filter physical coordinates after propagating any hidden merge anchor."""
+        if hidden_rows:
+            excluded = set(hidden_rows)
+            rows = [row for i, row in enumerate(rows, top) if i not in excluded]
+        if hidden_cols and rows:
+            excluded = set(hidden_cols)
+            visible = [i + left not in excluded for i in range(len(rows[0]))]
+            for i, row in enumerate(rows):
+                rows[i] = list(compress(row, visible))
+        return rows
+
+    @staticmethod
+    def _bounds(cell_range: str | None) -> tuple[int, int, int | None, int | None]:
+        if not cell_range:
+            return 1, 1, None, None
         try:
-            rows_iter = ws[cell_range]
-            if not isinstance(rows_iter[0], tuple):
-                rows_iter = [rows_iter]
+            left, top, right, bottom = range_boundaries(cell_range)
+            if left is not None and not (1 <= left <= right <= MAX_COLUMN):
+                raise ValueError
+            if top is not None and not (1 <= top <= bottom <= MAX_ROW):
+                raise ValueError
+            return left or 1, top or 1, right, bottom
+        except ValueError as exc:
+            raise FormatError(f"Invalid cell range: {cell_range}", detected_format="xlsx") from exc
 
-            data = []
-            for row in rows_iter:
-                if not isinstance(row, tuple):
-                    row = [row]
-                data.append([cell.value for cell in row])
-            return data
-
-        except Exception as e:
-            raise FormatError(f"Invalid cell range: {cell_range}", detected_format="xlsx") from e
-
-    def _read_full_sheet(self, ws: Any, ignore_hidden: bool) -> list[list[Any]]:
-        hidden_rows: set[int] = set()
-        hidden_cols: set[str] = set()
-
-        if ignore_hidden:
-            hidden_rows = {r for r, d in ws.row_dimensions.items() if d.hidden}
-            hidden_cols = {c for c, d in ws.column_dimensions.items() if d.hidden}
-
-        data = []
-        for row_idx, row in enumerate(ws.iter_rows(values_only=False), start=1):
-            if row_idx in hidden_rows:
+    @staticmethod
+    def _read_rows(
+        parser: Any, left: int, top: int, right: int | None, bottom: int | None
+    ) -> list[list[Any]]:
+        """Keep a requested window bounded even when distant cells have styling."""
+        rows: list[list[Any]] = []
+        width = right - left + 1 if right else 0
+        limit = right or MAX_COLUMN
+        for idx, cells in parser.parse():
+            if not cells or idx < top or idx > (bottom or MAX_ROW):
                 continue
+            row_values = [
+                (cell["column"] - left, None if cell["data_type"] == "e" else cell["value"])
+                for cell in cells
+                if left <= cell["column"] <= limit
+            ]
+            if not row_values:
+                continue
+            width = max(width, max(col for col, _value in row_values) + 1)
+            while len(rows) <= idx - top:
+                rows.append([])
+            row: list[Any] = [None] * width
+            for col, value in row_values:
+                row[col] = value
+            rows[idx - top] = row
+        if bottom:
+            while len(rows) <= bottom - top:
+                rows.append([])
+        for row in rows:
+            if len(row) < width:
+                row.extend([None] * (width - len(row)))
+        return rows
 
-            if hidden_cols:
-                from openpyxl.utils import get_column_letter
+    def _clip_merges(
+        self,
+        ws: Any,
+        merged: list[tuple[int, int, int, int]],
+        rows: list[list[Any]],
+        bounds: tuple[int, int, int | None, int | None],
+        strategy: str,
+    ) -> list[tuple[int, int, int, int]]:
+        """Project physical ranges into the requested window, retaining outside anchors."""
+        left, top, right, bottom = bounds
+        clipped = []
+        anchors: dict[tuple[int, int], tuple[int, int]] = {}
+        for r1, c1, r2, c2 in merged:
+            row, col = max(r1, top), max(c1, left)
+            end_row, end_col = min(r2, bottom or MAX_ROW), min(c2, right or MAX_COLUMN)
+            if row > end_row or col > end_col:
+                continue
+            clipped.append((row - top + 1, col - left + 1, end_row - top + 1, end_col - left + 1))
+            if strategy == "fill" and (row, col) != (r1, c1):
+                anchors[r1, c1] = row - top, col - left
 
-                row_values = [
-                    cell.value for cell in row if get_column_letter(cell.column) not in hidden_cols
-                ]
-            else:
-                row_values = [cell.value for cell in row]
-            data.append(row_values)
+        # Merge references are stored after the rows in OOXML. Only re-read
+        # values when the selection actually crosses a merge boundary.
+        if anchors:
+            self._extend_rows(rows, clipped)
+            with worksheet_parser(ws) as parser:
+                for idx, cells in parser.parse():
+                    for cell in cells:
+                        target = anchors.pop((idx, cell["column"]), None)
+                        if target is not None:
+                            row_idx, col_idx = target
+                            rows[row_idx][col_idx] = (
+                                None if cell["data_type"] == "e" else cell["value"]
+                            )
+                    if not anchors:
+                        break
+        return clipped
 
-        return data
+    @staticmethod
+    def _extend_rows(rows: list[list[Any]], ranges: list[tuple[int, int, int, int]]) -> None:
+        width = max(len(rows[0]) if rows else 0, max(r[3] for r in ranges))
+        height = max(r[2] for r in ranges)
+        if rows and len(rows[0]) < width:
+            for row in rows:
+                row.extend([None] * (width - len(row)))
+        while len(rows) < height:
+            rows.append([None] * width)
 
-    def _handle_merged_cells(self, ws: Any, strategy: str) -> None:
-        """Handle merged cells according to strategy."""
-        for merged_range in list(ws.merged_cells.ranges):
-            top_left = ws.cell(merged_range.min_row, merged_range.min_col).value
-            ws.unmerge_cells(str(merged_range))
+    def _apply_merges(
+        self,
+        rows: list[list[Any]],
+        ranges: list[tuple[int, int, int, int]],
+        strategy: str,
+    ) -> None:
+        """Fill the row buffers directly, without creating extra worksheet cells."""
+        self._extend_rows(rows, ranges)
+        if strategy == "skip":
+            return
+        for r1, c1, r2, c2 in ranges:
+            anchor = rows[r1 - 1][c1 - 1]
+            fill = anchor if strategy == "fill" else None
+            values = [fill] * (c2 - c1 + 1)
+            for row_idx in range(r1 - 1, r2):
+                rows[row_idx][c1 - 1 : c2] = values
+            rows[r1 - 1][c1 - 1] = anchor
 
-            if strategy == "fill":
-                for r in range(merged_range.min_row, merged_range.max_row + 1):
-                    for c in range(merged_range.min_col, merged_range.max_col + 1):
-                        ws.cell(r, c).value = top_left
+    def _to_frame(
+        self, rows: list[list[Any]], options: ParseOptions, *, native: bool = False
+    ) -> pd.DataFrame:
+        """Remove metadata and headers before pandas infers data column types."""
+        if not rows:
+            return pd.DataFrame()
+        width = len(rows[0])
+        if options.skip_rows and not options.cell_range:
+            del rows[: options.skip_rows]
+        if options.skip_footer:
+            del rows[-options.skip_footer :]
 
-            elif strategy == "first_only":
-                for r in range(merged_range.min_row, merged_range.max_row + 1):
-                    for c in range(merged_range.min_col, merged_range.max_col + 1):
-                        if r != merged_range.min_row or c != merged_range.min_col:
-                            ws.cell(r, c).value = None
-
-    # -------------------------------------------------------------------------
-    # Common
-    # -------------------------------------------------------------------------
-
-    def _apply_options(self, df: pd.DataFrame, options: ParseOptions) -> pd.DataFrame:
-        """Apply skip_footer and header options."""
-        if options.skip_footer > 0:
-            df = df.iloc[: -options.skip_footer]
-
-        if options.header_rows > 0 and len(df) >= options.header_rows:
-            df, columns = self._generate_column_names(df, options.header_rows)
-            df.columns = columns
-            df = df.reset_index(drop=True)
+        if 0 < options.header_rows <= len(rows):
+            headers = pd.DataFrame(rows[: options.header_rows], dtype=object)
+            _, columns = self._generate_column_names(headers, options.header_rows)
+            del rows[: options.header_rows]
         else:
-            df.columns = [f"col_{i}" for i in range(len(df.columns))]
+            columns = [f"col_{idx}" for idx in range(width)]
+        if options.max_rows is not None:
+            del rows[options.max_rows :]
 
-        return df
+        if native:
+            return pd.DataFrame(rows, columns=columns)
+        return self._openpyxl_frame(rows, columns, set(options.na_values or []))
 
-    def _clean_excel_data(self, df: pd.DataFrame, options: ParseOptions) -> pd.DataFrame:
-        """Replace Excel errors and custom NA values with NaN."""
-        na_values = EXCEL_ERRORS | set(options.na_values or [])
+    @staticmethod
+    def _openpyxl_frame(
+        rows: list[list[Any]], columns: list[str], na_values: set[str]
+    ) -> pd.DataFrame:
+        exact_integers: set[int] = set()
+        for row in rows:
+            for col, value in enumerate(row):
+                if isinstance(value, str) and value in na_values:
+                    row[col] = None
+                elif isinstance(value, float) and value.is_integer() and abs(value) < 2**53:
+                    # Use the same integer spelling as the cached reader when
+                    # a mixed numeric/text column is later coerced to strings.
+                    row[col] = int(value)
+                elif isinstance(value, int) and abs(value) >= 2**53:
+                    exact_integers.add(col)
 
-        for idx in range(len(df.columns)):
-            series = df.iloc[:, idx]
-            if series.dtype == object:
-                df.iloc[:, idx] = series.map(lambda x: np.nan if x in na_values else x)
-
-        return df
+        frame = pd.DataFrame(rows, columns=columns)
+        # Pandas otherwise casts a nullable integer column to float, undoing
+        # the exact XML integer read performed by the openpyxl fallback.
+        for col in exact_integers:
+            if pd.api.types.is_float_dtype(frame.dtypes.iloc[col]):
+                values = [row[col] for row in rows]
+                use_int64 = all(
+                    v is None or (isinstance(v, int) and -(2**63) <= v < 2**63) for v in values
+                )
+                # A mixed numeric column may already be exact as float64.
+                # Forcing it to object would later stringify its numbers.
+                if not use_int64 and all(not isinstance(v, int) or float(v) == v for v in values):
+                    continue
+                frame.isetitem(col, pd.array(values, dtype="Int64" if use_int64 else object))
+        return frame
 
     # -------------------------------------------------------------------------
     # Public API
@@ -289,11 +406,13 @@ class XLSXHandler(FormatHandler):
         try:
             file_desc = source.description
             try:
-                content = source.path if source.path is not None else source.read_bytes()
-                excel_file = fastexcel.read_excel(content)
-                return list(excel_file.sheet_names)
-            except (OSError, ValueError, RuntimeError) as e:
-                logger.debug("fastexcel sheet name read failed, falling back to openpyxl: %s", e)
+                with source.open_backend() as backend, load_calamine_workbook(backend) as workbook:
+                    return list(workbook.sheet_names)
+            except OSError:
+                if source.is_stream:
+                    raise
+            except (CalamineError, ValueError, RuntimeError) as e:
+                logger.debug("calamine sheet name read failed, falling back to openpyxl: %s", e)
 
             # Keep the openpyxl workbook inside the borrowed source lifetime.
             try:
@@ -318,9 +437,8 @@ class XLSXHandler(FormatHandler):
         """Validate that file can be parsed."""
         source = SourceHandle.coerce(file_source)
         try:
-            content = source.path if source.path is not None else source.read_bytes()
-            fastexcel.read_excel(content)
-            return True, None
+            with source.open_backend() as backend, load_calamine_workbook(backend):
+                return True, None
         except Exception as e:
             return False, str(e)
         finally:

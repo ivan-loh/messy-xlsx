@@ -1,180 +1,111 @@
-"""Tests for header detection mode configurations."""
+"""Header selection, confidence boundaries and fallback contracts."""
 
-from pathlib import Path
+import math
 
+import openpyxl
 import pytest
 
-from messy_xlsx import MessyWorkbook, SheetConfig
+from messy_xlsx import MessyWorkbook, SheetConfig, StructureError, read_excel
 
-# Get a few sample files for matrix testing
-SAMPLES_DIR = Path(__file__).parent.parent / "samples"
-TEST_FILES = list(SAMPLES_DIR.glob("*.xlsx"))[:10]  # First 10 files
+pytestmark = pytest.mark.contract
 
 
-class TestHeaderDetectionModes:
-    """Test header detection mode variations."""
-
-    @pytest.mark.parametrize("mode", ["auto", "manual", "smart"])
-    def test_header_mode_on_simple_file(self, sample_xlsx, mode):
-        """Test all header modes on simple file."""
-        config = SheetConfig(auto_detect=True, header_detection_mode=mode)
-
-        with MessyWorkbook(sample_xlsx, sheet_config=config) as wb:
-            df = wb.to_dataframe()
-            assert df is not None
-            assert len(df.columns) > 0
-
-    @pytest.mark.parametrize("sample_file", TEST_FILES, ids=lambda f: f.name)
-    @pytest.mark.parametrize("mode", ["auto", "smart"])
-    def test_auto_modes_on_samples(self, sample_file, mode):
-        """Test auto and smart modes on sample files."""
-        config = SheetConfig(auto_detect=True, header_detection_mode=mode)
-
-        with MessyWorkbook(sample_file, sheet_config=config) as wb:
-            df = wb.to_dataframe()
-            assert df is not None
-
-    def test_manual_mode_ignores_detection(self, messy_xlsx):
-        """Test manual mode ignores auto-detection."""
-        config = SheetConfig(
-            skip_rows=1, header_rows=1, header_detection_mode="manual", auto_detect=False
-        )
-
-        with MessyWorkbook(messy_xlsx, sheet_config=config) as wb:
-            df = wb.to_dataframe()
-            assert df is not None
+def _write(path, rows):
+    book = openpyxl.Workbook()
+    for row in rows:
+        book.active.append(row)
+    book.save(path)
+    book.close()
+    return path
 
 
-class TestConfidenceThresholds:
-    """Test header confidence threshold variations."""
+@pytest.mark.parametrize(
+    ("mode", "auto_detect", "skip", "expected_header"),
+    [
+        ("manual", True, 1, 1),
+        ("manual", False, 2, 2),
+        ("smart", True, 0, 2),
+        ("smart", True, 1, 1),
+        ("auto", True, 1, 2),
+        ("auto", False, 1, 1),
+    ],
+)
+def test_explicit_rows_and_detection_precedence(tmp_path, mode, auto_detect, skip, expected_header):
+    rows = [
+        ("Inventory",),
+        ("First field", "Second field"),
+        ("item_code", "unit_cost"),
+        ("Part-A", 0),
+        ("Part-B", -75),
+    ]
+    path = _write(tmp_path / "two_candidates.xlsx", rows)
+    frame = read_excel(
+        path,
+        header_detection_mode=mode,
+        auto_detect=auto_detect,
+        skip_rows=skip,
+        normalize=False,
+        sanitize_column_names=False,
+    )
+    assert tuple(frame.columns) == rows[expected_header]
+    assert list(frame.itertuples(index=False, name=None)) == rows[expected_header + 1 :]
 
-    @pytest.mark.parametrize("threshold", [0.5, 0.7, 0.9, 1.0])
-    def test_confidence_thresholds(self, sample_xlsx, threshold):
-        """Test different confidence thresholds."""
-        config = SheetConfig(
-            auto_detect=True, header_detection_mode="auto", header_confidence_threshold=threshold
-        )
 
-        with MessyWorkbook(sample_xlsx, sheet_config=config) as wb:
-            df = wb.to_dataframe()
-            assert df is not None
+def test_confidence_boundary_and_case_insensitive_patterns(tmp_path):
+    rows = [("Units shipped", "Order region"), (12, "South"), (0, "East")]
+    path = _write(tmp_path / "patterns.xlsx", rows)
 
-    def test_low_confidence_fallback(self, temp_dir):
-        """Test fallback when confidence is low."""
-        file_path = temp_dir / "low_conf.xlsx"
+    def confidence(patterns):
+        with MessyWorkbook(path, sheet_config=SheetConfig(header_patterns=patterns)) as workbook:
+            return workbook.get_structure().header_confidence
 
-        import openpyxl
+    matching = [r"^UNITS\b", r"REGION$"]
+    score = confidence(None)
+    assert 0 < score < confidence(matching) <= 1
+    assert confidence(["unrelated"]) == score
+    assert confidence(None) == score
 
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        # All numeric rows (hard to detect header)
-        ws.append([1, 2, 3])
-        ws.append([4, 5, 6])
-        ws.append([7, 8, 9])
-        wb.save(file_path)
-        wb.close()
-
-        config = SheetConfig(
-            auto_detect=True,
+    def parse(threshold, patterns=None):
+        return read_excel(
+            path,
             header_detection_mode="auto",
-            header_confidence_threshold=0.9,
-            header_fallback="first_row",
+            header_patterns=patterns,
+            header_confidence_threshold=threshold,
+            header_fallback="error",
+            sanitize_column_names=False,
         )
 
-        with MessyWorkbook(file_path, sheet_config=config) as mwb:
-            df = mwb.to_dataframe()
-            assert df is not None
+    above = math.nextafter(score, 1)
+    with pytest.raises(StructureError, match="confidence"):
+        parse(above)
+    for frame in (parse(score), parse(above, matching)):
+        assert tuple(frame.columns) == rows[0]
+        assert list(frame.itertuples(index=False, name=None)) == rows[1:]
 
 
-class TestHeaderPatterns:
-    """Test header pattern matching."""
-
-    def test_pattern_matching_boost(self, temp_dir):
-        """Test patterns boost header confidence."""
-        file_path = temp_dir / "patterns.xlsx"
-
-        import openpyxl
-
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.append(["Customer Name", "Invoice Date", "Amount"])
-        ws.append(["Alice", "2024-01-01", 1000])
-        wb.save(file_path)
-        wb.close()
-
-        config = SheetConfig(
-            auto_detect=True, header_patterns=[r".*name.*", r".*date.*", r".*amount.*"]
-        )
-
-        with MessyWorkbook(file_path, sheet_config=config) as mwb:
-            structure = mwb.get_structure()
-            # Patterns should boost confidence
-            assert structure.header_confidence >= 0.7
-
-    def test_no_pattern_match(self, temp_dir):
-        """Test when patterns don't match."""
-        file_path = temp_dir / "no_match.xlsx"
-
-        import openpyxl
-
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.append(["A", "B", "C"])
-        ws.append([1, 2, 3])
-        wb.save(file_path)
-        wb.close()
-
-        config = SheetConfig(auto_detect=True, header_patterns=[r".*customer.*", r".*invoice.*"])
-
-        with MessyWorkbook(file_path, sheet_config=config) as mwb:
-            df = mwb.to_dataframe()
-            assert df is not None
-
-
-class TestHeaderFallbacks:
-    """Test header fallback strategies."""
-
-    def test_first_row_fallback(self, temp_dir):
-        """Test first_row fallback strategy."""
-        file_path = temp_dir / "ambiguous.xlsx"
-
-        import openpyxl
-
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.append([1, 2, 3])
-        ws.append([4, 5, 6])
-        wb.save(file_path)
-        wb.close()
-
-        config = SheetConfig(
-            auto_detect=True, header_detection_mode="auto", header_fallback="first_row"
-        )
-
-        with MessyWorkbook(file_path, sheet_config=config) as mwb:
-            df = mwb.to_dataframe()
-            assert df is not None
-
-    def test_none_fallback(self, temp_dir):
-        """Test none fallback (no headers)."""
-        file_path = temp_dir / "no_header.xlsx"
-
-        import openpyxl
-
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.append([1, 2, 3])
-        ws.append([4, 5, 6])
-        wb.save(file_path)
-        wb.close()
-
-        config = SheetConfig(
-            auto_detect=True,
-            header_detection_mode="auto",
-            header_confidence_threshold=0.99,
-            header_fallback="none",
-        )
-
-        with MessyWorkbook(file_path, sheet_config=config) as mwb:
-            df = mwb.to_dataframe()
-            assert df is not None
+@pytest.mark.parametrize("width", [2, 5])
+@pytest.mark.parametrize("skip", [0, 1])
+@pytest.mark.parametrize("fallback", ["none", "first_row", "error"])
+def test_numeric_sheets_use_selected_fallback(tmp_path, width, skip, fallback):
+    rows = [tuple(10 * i + j for j in range(width)) for i in range(5)]
+    path = _write(tmp_path / "numeric.xlsx", rows)
+    config = SheetConfig(
+        header_detection_mode="auto",
+        header_fallback=fallback,
+        skip_rows=skip,
+        sanitize_column_names=False,
+    )
+    with MessyWorkbook(path, sheet_config=config) as workbook:
+        assert workbook.get_structure().header_row is None
+        if fallback == "error":
+            with pytest.raises(StructureError, match="confidence"):
+                workbook.to_dataframe()
+            return
+        frame = workbook.to_dataframe()
+    if fallback == "first_row":
+        assert list(frame.columns) == [str(value) for value in rows[0]]
+        expected = rows[1:]
+    else:
+        assert list(frame.columns) == [f"col_{i}" for i in range(width)]
+        expected = rows[skip:]
+    assert list(frame.itertuples(index=False, name=None)) == expected

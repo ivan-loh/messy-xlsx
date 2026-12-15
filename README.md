@@ -15,7 +15,7 @@ pip install messy-xlsx
 # Optional: formula-evaluation fallback for individual cell access
 pip install messy-xlsx[formulas]
 
-# Optional: legacy .xls support
+# Optional fallback reader for legacy .xls files
 pip install messy-xlsx[xls]
 
 # Everything
@@ -110,7 +110,7 @@ SheetConfig(merge_strategy="banana")   # ValueError
 ## Multi-Sheet
 
 ```python
-from messy_xlsx import MessyWorkbook, analyze_excel, read_all_sheets
+from messy_xlsx import MessyWorkbook, MultiSheetParser, analyze_excel, read_all_sheets
 
 # Select likely data sheets, skipping empty and pivot-like sheets by default
 results = read_all_sheets("data.xlsx")
@@ -122,6 +122,12 @@ info = analyze_excel("data.xlsx")
 for sheet in info:
     print(f"{sheet.name}: {sheet.row_count} rows, {sheet.column_count} cols")
 
+# Compare the original cells and headers with the normalized data
+parser = MultiSheetParser("data.xlsx")
+for sheet in info:
+    if sheet.name in results:
+        raw = parser.read_raw_sheet(sheet.name, header_row=sheet.header_row)
+
 # To attempt every sheet instead, use the workbook API
 with MessyWorkbook("data.xlsx") as wb:
     all_sheets, errors = wb.to_dataframes(include_errors=True)
@@ -129,7 +135,19 @@ with MessyWorkbook("data.xlsx") as wb:
 
 `read_all_sheets()` and `analyze_excel()` accept filesystem paths to XLSX,
 XLSM, or XLS workbooks. For buffers, CSV/TSV files, or unfiltered all-sheet
-parsing, use `MessyWorkbook`.
+parsing, use `MessyWorkbook`. A file with an Excel suffix can also be read
+as delimited text when its sample contains multiple consistent records.
+
+Bulk reads include one-column lists by default. Set `min_cols=2` to retain
+the older width filter. Bulk reads include hidden values and keep multiple
+sections together. For the first detected table with hidden rows and columns
+excluded, use `read_excel()`. For separate tables, use `read_excel_tables()`.
+
+To read a subset, pass `sheets=["Sales"]` to `read_all_sheets()`. Only selected
+sheets undergo structure analysis. Set `normalize_numbers=False`,
+`normalize_dates=False`, or `normalize_whitespace=False` to turn off individual
+steps. See the [parsing benchmarks](benchmarks/README.md) for timings, peak
+memory and reproduction steps.
 
 ## Output
 
@@ -139,7 +157,7 @@ and mixed-type columns are coerced to strings.
 ## Dependencies
 
 - Python >= 3.11
-- fastexcel >= 0.19
+- python-calamine >= 0.10.0
 - openpyxl >= 3.1.5
 - pandas >= 3.0
 - numpy >= 2.4
@@ -148,7 +166,7 @@ and mixed-type columns are coerced to strings.
 Optional:
 
 - `formulas >= 1.3.4` (formula-evaluation fallback for `get_cell()`)
-- `xlrd >= 2.0.2` (legacy XLS support)
+- `xlrd >= 2.0.2` (fallback for XLS files Calamine cannot open)
 
 `SheetConfig.evaluate_formulas` does not recalculate a DataFrame: it chooses
 between the workbook's saved formula results and formula expressions. See the
@@ -160,6 +178,9 @@ between the workbook's saved formula results and formula expressions. See the
 # Install with dev dependencies
 make install
 
+# Check API contracts and upload compatibility during development
+make test-contracts
+
 # Run tests, lint, type check
 make ci
 
@@ -169,6 +190,9 @@ make benchmark
 # Serve documentation locally
 make docs
 ```
+
+See the [testing guide](tests/README.md) for generated cases, corpus checks
+and instructions for reproducing a failure.
 
 ## License
 

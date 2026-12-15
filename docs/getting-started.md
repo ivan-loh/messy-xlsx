@@ -9,7 +9,7 @@ pip install messy-xlsx
 # With formula-evaluation fallback for individual cell access
 pip install messy-xlsx[formulas]
 
-# With legacy .xls support
+# With the optional xlrd reader for legacy .xls files
 pip install messy-xlsx[xls]
 
 # Everything
@@ -114,6 +114,31 @@ for sheet in info:
 XLSM, or XLS workbooks. Use `MessyWorkbook.to_dataframes()` when the input is a
 buffer, when every sheet should be attempted, or when structured per-sheet
 errors are needed.
+
+### Comparing a preview with the original cells
+
+Use the zero-based `header_row` from the analysis to skip any titles above
+the header. The raw frame retains the original header labels and interior
+blank rows and columns. Dates and numbers use the cell values saved in the
+workbook, so Excel display formatting such as a custom number mask is omitted.
+
+```python
+from messy_xlsx import MultiSheetParser, read_all_sheets
+
+parser = MultiSheetParser("data.xlsx")
+for sheet in parser.analyze_sheets():
+    if sheet.skip_reason is None:
+        raw = parser.read_raw_sheet(sheet.name, header_row=sheet.header_row)
+        print(sheet.name, raw.head())
+
+# Only analyze and parse the requested sheet. Leave text numbers as text.
+sales = read_all_sheets("data.xlsx", sheets=["Sales"], normalize_numbers=False)
+```
+
+The multi-sheet reader also accepts `normalize_dates=False` and
+`normalize_whitespace=False`. All three switches default to `True`.
+Use `read_raw_sheet()` to bypass missing-value handling, column sanitization
+and type normalization together.
 
 ## Error Handling
 

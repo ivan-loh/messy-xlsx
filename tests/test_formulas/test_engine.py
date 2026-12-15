@@ -1,105 +1,99 @@
-"""Unit tests for FormulaEngine."""
+"""Formula engine policy, cache isolation and optional evaluator fallbacks."""
+
+import logging
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock, call
+
+import pytest
 
 from messy_xlsx import MessyWorkbook
 from messy_xlsx.formulas import FormulaConfig, FormulaEngine, FormulaEvaluationMode
 
 
-class TestFormulaEngine:
-    """Test formula evaluation engine."""
+@pytest.fixture
+def evaluators(monkeypatch):
+    """Use predictable optional libraries without replacing FormulaEngine's own logic."""
+    primary, secondary = Mock(), Mock()
+    monkeypatch.setitem(sys.modules, "xlcalculator", primary)
+    monkeypatch.setitem(sys.modules, "formulas", secondary)
+    model = secondary.ExcelModel.return_value.loads.return_value.finish.return_value
+    return primary.Evaluator.return_value.evaluate, model
 
-    def test_cached_only_returns_cached_value_without_evaluating(self):
-        """CACHED_ONLY must never invoke an evaluator."""
-        config = FormulaConfig(mode=FormulaEvaluationMode.CACHED_ONLY)
-        engine = FormulaEngine(config)
 
-        def should_not_evaluate(cell_ref):
-            raise AssertionError(f"unexpected evaluation of {cell_ref}")
+@pytest.mark.parametrize(
+    ("mode", "cached", "expected", "evaluates"),
+    [
+        (FormulaEvaluationMode.DISABLED, 12, 12, False),
+        (FormulaEvaluationMode.CACHED_ONLY, None, None, False),
+        (FormulaEvaluationMode.CACHED_ONLY, 12, 12, False),
+        (FormulaEvaluationMode.CACHED_WITH_FALLBACK, 0, 0, False),
+        (FormulaEvaluationMode.CACHED_WITH_FALLBACK, False, False, False),
+        (FormulaEvaluationMode.CACHED_WITH_FALLBACK, "", "", False),
+        (FormulaEvaluationMode.CACHED_WITH_FALLBACK, None, 24, True),
+        (FormulaEvaluationMode.ALWAYS_EVALUATE, 12, 24, True),
+    ],
+)
+def test_engine_mode_precedence(evaluators, mode, cached, expected, evaluates):
+    evaluate, secondary = evaluators
+    evaluate.return_value = 24
+    engine = FormulaEngine(FormulaConfig(mode=mode))
+    engine.load_workbook("primary.xlsx")
+    result = engine.evaluate("Data", 7, 28, cached_value=cached)
+    assert result == expected
+    assert type(result) is type(expected)
+    if evaluates:
+        evaluate.assert_called_once_with("Data!AB7")
+    else:
+        evaluate.assert_not_called()
+    secondary.calculate.assert_not_called()
 
-        engine._evaluate_formula = should_not_evaluate
 
-        assert engine.evaluate("Sheet", 1, 1, cached_value=12) == 12
+def test_cache_is_scoped_to_workbook_sheet_and_coordinate(evaluators):
+    evaluate, _ = evaluators
+    evaluate.side_effect = [10, 11, 12, 13, 14]
+    engine = FormulaEngine()
+    engine.load_workbook("one.xlsx")
+    assert engine.evaluate("Data", 2, 1) == 10
+    assert engine.evaluate("Data", 2, 1) == 10
+    assert engine.evaluate("Data", 3, 1) == 11
+    assert engine.evaluate("Other", 2, 1) == 12
+    engine.clear_cache()
+    assert engine.evaluate("Data", 2, 1) == 13
+    engine.load_workbook("two.xlsx")
+    assert engine.evaluate("Data", 2, 1) == 14
+    assert evaluate.call_args_list == [
+        call("Data!A2"),
+        call("Data!A3"),
+        call("Other!A2"),
+        call("Data!A2"),
+        call("Data!A2"),
+    ]
 
-    def test_fallback_prefers_cached_value(self):
-        """Fallback mode uses a real cached result when one exists."""
-        config = FormulaConfig(mode=FormulaEvaluationMode.CACHED_WITH_FALLBACK)
-        engine = FormulaEngine(config)
 
-        def should_not_evaluate(cell_ref):
-            raise AssertionError(f"unexpected evaluation of {cell_ref}")
+def test_secondary_evaluator_and_unsupported_placeholder(evaluators, caplog):
+    evaluate, secondary = evaluators
+    evaluate.side_effect = ValueError("unknown function")
+    secondary.books = {"book": {"Data": {"B5": SimpleNamespace(value=93)}}}
+    engine = FormulaEngine(FormulaConfig(unsupported_value="missing formula"))
+    engine.load_workbook("primary.xlsx")
+    with caplog.at_level(logging.DEBUG, logger="messy_xlsx.formulas.engine"):
+        assert engine.evaluate("Data", 5, 2) == 93
+        secondary.calculate.side_effect = ValueError("backend unavailable")
+        assert engine.evaluate("Data", 6, 2) == "missing formula"
+    assert evaluate.call_args_list == [call("Data!B5"), call("Data!B6")]
+    assert secondary.calculate.call_count == 2
+    assert any("Data!B5" in msg and "unsupported" in msg for msg in caplog.messages)
+    assert any("Data!B6" in msg and "backend unavailable" in msg for msg in caplog.messages)
 
-        engine._evaluate_formula = should_not_evaluate
 
-        assert engine.evaluate("Sheet", 1, 1, cached_value=12) == 12
-
-    def test_fallback_evaluates_when_cached_value_is_missing(self):
-        """Fallback mode evaluates only when no cached result is available."""
-        config = FormulaConfig(mode=FormulaEvaluationMode.CACHED_WITH_FALLBACK)
-        engine = FormulaEngine(config)
-        engine._evaluate_formula = lambda cell_ref: 24
-
-        assert engine.evaluate("Sheet", 1, 1, cached_value=None) == 24
-
-    def test_always_evaluate_ignores_cached_value(self):
-        """ALWAYS_EVALUATE replaces even a populated cached result."""
-        config = FormulaConfig(mode=FormulaEvaluationMode.ALWAYS_EVALUATE)
-        engine = FormulaEngine(config)
-        engine._evaluate_formula = lambda cell_ref: 24
-
-        assert engine.evaluate("Sheet", 1, 1, cached_value=12) == 24
-
-    def test_cached_value_mode(self, messy_xlsx):
-        """Test that CACHED_ONLY mode parses without errors."""
-        config = FormulaConfig(mode=FormulaEvaluationMode.CACHED_ONLY)
-
-        with MessyWorkbook(messy_xlsx, formula_config=config) as wb:
-            df = wb.to_dataframe("Report")
-
-            # Note: formula modes only affect get_cell(), not to_dataframe()
-            # (to_dataframe always uses data_only=True). This test verifies
-            # that the mode doesn't crash the pipeline.
-            assert len(df) > 0
-            assert len(df.columns) > 0
-
-    def test_disabled_mode(self, messy_xlsx):
-        """Test that DISABLED mode parses without errors."""
-        config = FormulaConfig(mode=FormulaEvaluationMode.DISABLED)
-
-        with MessyWorkbook(messy_xlsx, formula_config=config) as wb:
-            df = wb.to_dataframe("Report")
-
-            assert len(df) > 0
-
-    def test_fallback_mode(self, messy_xlsx):
-        """Test that CACHED_WITH_FALLBACK mode parses without errors."""
-        config = FormulaConfig(mode=FormulaEvaluationMode.CACHED_WITH_FALLBACK)
-
-        with MessyWorkbook(messy_xlsx, formula_config=config) as wb:
-            df = wb.to_dataframe("Report")
-
-            assert len(df) > 0
-
-    def test_unsupported_function_handling(self):
-        """Test handling unsupported functions."""
-        config = FormulaConfig(raise_on_unsupported=False, unsupported_value="#UNSUPPORTED")
-
-        FormulaEngine(config)
-
-        # Should not raise error, return placeholder
-        assert config.unsupported_value == "#UNSUPPORTED"
-
-    def test_formula_detection(self, messy_xlsx):
-        """Test detecting formulas in workbook with known formulas."""
-        with MessyWorkbook(messy_xlsx) as wb:
-            structure = wb.get_structure("Report")
-
-            # messy_xlsx fixture has formulas (=B5+C5, =SUM(...))
-            assert structure.has_formulas is True
-
-    def test_cell_formula_access(self, messy_xlsx):
-        """Test accessing cell formulas."""
-        with MessyWorkbook(messy_xlsx) as wb:
-            # Access a cell that should have a formula
-            cell = wb.get_cell("Report", 5, 4)  # Total column
-
-            # Should have either a value or formula
-            assert cell.value is not None or cell.formula is not None
+def test_formula_detection_and_cell_access(messy_xlsx, sample_xlsx):
+    config = FormulaConfig(mode=FormulaEvaluationMode.CACHED_ONLY)
+    with MessyWorkbook(messy_xlsx, formula_config=config) as workbook:
+        assert workbook.get_structure("Report").has_formulas is True
+        total = workbook.get_cell("Report", 5, 4)
+        assert total.formula == "=B5+C5"
+        assert total.value is None
+        assert workbook.get_cell("Report", 5, 2).formula is None
+    with MessyWorkbook(sample_xlsx, formula_config=config) as workbook:
+        assert workbook.get_structure("Data").has_formulas is False

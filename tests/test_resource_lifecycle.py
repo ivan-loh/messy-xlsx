@@ -25,6 +25,8 @@ from messy_xlsx.parsing import (
     XLSXHandler,
 )
 
+pytestmark = pytest.mark.contract
+
 
 class _ExpectedFailure(RuntimeError):
     """Failure injected after a workbook has been constructed."""
@@ -369,10 +371,10 @@ def test_xlsx_sheet_name_fallback_closes_workbook_when_sheetnames_raise(
 
     loaded_workbook = SheetNameFailureWorkbook("xlsx")
 
-    def fail_fastexcel(_source: object) -> None:
+    def fail_calamine(_source: object) -> None:
         raise RuntimeError("force openpyxl fallback")
 
-    monkeypatch.setattr(xlsx_handler_module.fastexcel, "read_excel", fail_fastexcel)
+    monkeypatch.setattr(xlsx_handler_module, "load_calamine_workbook", fail_calamine)
     monkeypatch.setattr(
         xlsx_handler_module.openpyxl,
         "load_workbook",
@@ -435,20 +437,13 @@ def _track_csv_string_streams(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
-def test_csv_parse_closes_library_created_text_stream_on_success(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _track_csv_string_streams(monkeypatch)
-
-    result = CSVHandler().parse(
-        io.BytesIO(b"Name,Value\nA,1\n"),
-        None,
-        ParseOptions(auto_detect_header=False),
-    )
-
+def test_csv_parse_restores_caller_stream_on_success() -> None:
+    stream = io.BytesIO(b"Name,Value\nA,1\n")
+    stream.seek(3)
+    result = CSVHandler().parse(stream, None, ParseOptions(auto_detect_header=False))
     assert not result.empty
-    assert _TrackedStringIO.instances
-    assert all(stream.closed for stream in _TrackedStringIO.instances)
+    assert not stream.closed
+    assert stream.tell() == 3
 
 
 def _count_descriptors_resolving_to(path: Path) -> int:
@@ -482,25 +477,20 @@ def test_repeated_read_excel_does_not_grow_descriptors_for_target(
     assert after == before
 
 
-def test_csv_parse_closes_library_created_text_stream_on_failure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _track_csv_string_streams(monkeypatch)
+def test_csv_parse_restores_caller_stream_on_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    stream = io.BytesIO(b"Name,Value\nA,1\n")
+    stream.seek(3)
 
-    def fail_read_csv(*_args: Any, **_kwargs: Any) -> None:
+    def fail_read_csv(source: Any, **_kwargs: Any) -> None:
+        source.read(1)
         raise ValueError("injected CSV parse failure")
 
     monkeypatch.setattr(csv_handler_module.pd, "read_csv", fail_read_csv)
 
     with pytest.raises(FormatError, match="Cannot parse CSV file"):
-        CSVHandler().parse(
-            io.BytesIO(b"Name,Value\nA,1\n"),
-            None,
-            ParseOptions(auto_detect_header=False),
-        )
-
-    assert _TrackedStringIO.instances
-    assert all(stream.closed for stream in _TrackedStringIO.instances)
+        CSVHandler().parse(stream, None, ParseOptions(auto_detect_header=False))
+    assert not stream.closed
+    assert stream.tell() == 3
 
 
 def test_csv_metadata_detection_closes_library_created_text_stream(
@@ -522,10 +512,10 @@ def test_csv_metadata_failure_closes_library_created_text_stream(
 ) -> None:
     _track_csv_string_streams(monkeypatch)
 
-    def fail_read_csv(*_args: Any, **_kwargs: Any) -> None:
-        raise pd.errors.ParserError("injected metadata failure")
+    def fail_reader(*_args: Any, **_kwargs: Any) -> None:
+        raise csv_handler_module.csv.Error("injected metadata failure")
 
-    monkeypatch.setattr(csv_handler_module.pd, "read_csv", fail_read_csv)
+    monkeypatch.setattr(csv_handler_module.csv, "reader", fail_reader)
 
     assert MetadataRowDetector().detect_skip_rows_from_text("A,B\n1,2\n", ",") == 0
     assert _TrackedStringIO.instances

@@ -8,6 +8,7 @@ from typing import Any
 
 import pandas as pd
 
+from messy_xlsx._ooxml import formula_cache_counts
 from messy_xlsx.enums import (
     DataType,
     FormatType,
@@ -51,7 +52,7 @@ from messy_xlsx.workbook import MessyWorkbook
 # Package Metadata
 # ============================================================================
 
-__version__ = "0.10.0"
+__version__ = "0.11.0"
 
 __all__ = [
     "CellValue",
@@ -81,6 +82,7 @@ __all__ = [
     "UnsupportedFunctionError",
     "analyze_excel",
     "analyze_structure",
+    "formula_cache_counts",
     "read_all_sheets",
     "read_excel",
     "read_excel_tables",

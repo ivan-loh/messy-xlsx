@@ -5,12 +5,12 @@
 # ============================================================================
 
 from collections.abc import Iterator
-from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pandas as pd
 
 from messy_xlsx.models import CellValue, SheetConfig, StructureInfo, TableInfo
+from messy_xlsx.parsing.parse_plan import resolve_table_config
 
 if TYPE_CHECKING:
     from messy_xlsx.workbook import MessyWorkbook
@@ -59,14 +59,26 @@ class MessyTable:
 
     def to_dataframe(self, config: SheetConfig | None = None) -> pd.DataFrame:
         """Convert table to DataFrame."""
-        range_str = self._info.to_range_string()
-
         # Inherit the workbook defaults when no table-specific config is given,
         # while keeping both workbook- and caller-owned configs reusable.
-        base_config = config if config is not None else self._sheet._workbook._sheet_config
-        config = replace(base_config, cell_range=range_str)
+        workbook = self._sheet._workbook
+        defaults = workbook._sheet_config
+        base_config = config if config is not None else defaults
+        structure, table = self._sheet.structure, self._info
+        if base_config.auto_detect and base_config.header_patterns != defaults.header_patterns:
+            # Patterns can change the chosen header, but table boundaries are
+            # independent of them. Leave the sheet's default evidence intact.
+            structure = workbook._analyze_structure(self._sheet.name, base_config)
+            for candidate in structure.table_ranges:
+                if (
+                    candidate["start_row"] == self.start_row
+                    and candidate["end_row"] == self.end_row
+                ):
+                    table = TableInfo(**candidate)
+                    break
 
-        return self._sheet._workbook._parse_sheet(self._sheet.name, config)
+        config = resolve_table_config(base_config, structure, table)
+        return workbook._parse_sheet(self._sheet.name, config)
 
 
 # ============================================================================

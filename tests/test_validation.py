@@ -5,6 +5,8 @@ import pytest
 from messy_xlsx.formulas.config import FormulaConfig
 from messy_xlsx.models import SheetConfig
 
+pytestmark = pytest.mark.contract
+
 
 class TestSheetConfigValidation:
     """Test bounds validation on SheetConfig fields."""

@@ -7,6 +7,8 @@
 import numpy as np
 import pandas as pd
 
+from messy_xlsx.normalization.whitespace import _ALL_WS_PATTERN
+
 # ============================================================================
 # Config
 # ============================================================================
@@ -107,7 +109,7 @@ class MissingValueHandler:
         Returns:
             DataFrame with standardized missing values
         """
-        df = df.copy()
+        df = df.copy(deep=False)
 
         if self.preserve_types:
             df = self._type_aware_replace(df)
@@ -134,50 +136,24 @@ class MissingValueHandler:
         - Numeric columns: use np.nan (standard for floats)
         - Other types: use pd.NA (pandas nullable)
         """
-        # Pre-compute missing values set for O(1) lookups
         missing_set = set(self.missing_values)
+        if self.empty_string_as_na:
+            missing_set.add("")
 
-        for idx, _col in enumerate(df.columns):
-            series = df.iloc[:, idx].copy()
-            col_dtype = series.dtype
-
-            # Determine appropriate null value
-            if col_dtype == "object":
-                null_value = None
-            elif isinstance(col_dtype, pd.StringDtype):
-                # Handle pandas StringDtype (nullable string type)
-                null_value = pd.NA
-            elif hasattr(col_dtype, "numpy_dtype"):
-                # Handle pandas extension types with numpy backing
-                np_dtype = col_dtype.numpy_dtype
-                if np.issubdtype(np_dtype, np.floating) or np.issubdtype(np_dtype, np.integer):
-                    null_value = np.nan
-                else:
-                    null_value = pd.NA
-            elif hasattr(col_dtype, "kind"):
-                # Standard numpy dtypes
-                if np.issubdtype(col_dtype, np.floating) or np.issubdtype(col_dtype, np.integer):
-                    null_value = np.nan
-                else:
-                    null_value = pd.NA
-            else:
-                # Fallback for other extension types
-                null_value = pd.NA
-
-            # Vectorized replacement using isin() - single pass instead of N passes
+        for idx, dtype in enumerate(df.dtypes):
+            # Only columns that can hold strings can contain a missing token.
+            if dtype.kind not in "OUS":
+                continue
+            series = df.iloc[:, idx]
+            values = dtype.categories if isinstance(dtype, pd.CategoricalDtype) else series
+            kind = pd.api.types.infer_dtype(values, skipna=True)
+            if kind not in ("mixed", "mixed-integer", "string"):
+                continue
             mask = series.isin(missing_set)
+            if self.empty_string_as_na:
+                mask |= series.str.fullmatch(_ALL_WS_PATTERN, na=False)
             if mask.any():
-                series.loc[mask] = null_value
-
-            # Handle empty strings (for object dtype and StringDtype)
-            is_string_type = col_dtype == "object" or isinstance(col_dtype, pd.StringDtype)
-            if self.empty_string_as_na and is_string_type:
-                # Empty string and whitespace-only in single mask operation
-                str_series = series.astype(str)
-                empty_mask = (series == "") | str_series.str.fullmatch(r"\s*", na=False)
-                if empty_mask.any():
-                    series.loc[empty_mask] = null_value
-
-            df.isetitem(idx, series)
+                series.loc[mask] = None if pd.api.types.is_object_dtype(dtype) else pd.NA
+                df.isetitem(idx, series)
 
         return df

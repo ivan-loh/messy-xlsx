@@ -79,7 +79,7 @@ DATE_PATTERNS = [
     r".*updated.*",
     r".*due.*",
     r".*start.*",
-    r".*end.*",
+    r"(?:.*[^a-z])?end(?:$|[^a-z])",
     r".*period.*",
     r".*born.*",
     r".*birth.*",
@@ -142,16 +142,15 @@ class SemanticTypeInference:
         """Detect when inferred type doesn't match actual data type."""
         warnings = []
         hints = hints or self.infer_types(df)
+        first_dtype: dict[str, str] = {}
+        for name, dtype in df.dtypes.items():
+            first_dtype.setdefault(name, str(dtype))
 
         for col, expected_type in hints.items():
-            if col not in df.columns:
+            if col not in first_dtype:
                 continue
 
-            column_positions = [idx for idx, name in enumerate(df.columns) if name == col]
-            if not column_positions:
-                continue
-
-            actual_dtype = str(df.iloc[:, column_positions[0]].dtype)
+            actual_dtype = first_dtype[col]
 
             if expected_type == "DECIMAL":
                 if "datetime" in actual_dtype or "timestamp" in actual_dtype:

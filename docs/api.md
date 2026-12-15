@@ -19,7 +19,15 @@
 ## Sheet and table access
 
 `MessyWorkbook.get_sheet()` returns a `MessySheet`. Detected tables are exposed
-as `MessyTable` objects through `MessySheet.tables`.
+as `MessyTable` objects through `MessySheet.tables`. Each table uses its own
+detected header. Its `row_count` counts physical rows after that header,
+including hidden and blank rows within the table. Normalization and visibility
+settings can reduce the number of rows returned by `to_dataframe()`.
+
+For a manual table read, `skip_rows` starts at the beginning of that table.
+It counts visible rows unless `include_hidden=True`. Skipping the entire
+table raises `StructureError`. A configuration passed to `table.to_dataframe()`
+can be reused on another table.
 
 ::: messy_xlsx.sheet.MessySheet
     options:
@@ -44,6 +52,12 @@ as `MessyTable` objects through `MessySheet.tables`.
 
 ## Convenience functions
 
+With automatic structure detection, a direct read selects the first table.
+If an inferred break leaves it without records, the reader can select a later
+section or retry without the inferred footer. An explicit footer, cell range
+or row filter still applies. Use `read_excel_tables()` to inspect each
+detected section separately.
+
 ::: messy_xlsx.read_excel
 
 ::: messy_xlsx.read_excel_tables
@@ -52,6 +66,17 @@ as `MessyTable` objects through `MessySheet.tables`.
 
 ## Multi-sheet API
 
+`SheetInfo.header_row` and the `header_row` argument to
+`MultiSheetParser.read_raw_sheet()` are zero-based. Worksheet coordinates
+and `StructureInfo.header_row` are one-based. Bulk selection filters leave
+the detected header available for an explicit `parse_sheet()` call.
+
+Bulk reads include hidden rows and columns, exclude pivots by default, and
+retain all sections below the header. The default minimum size is two rows
+and one column. A sheet with only column labels has no data rows.
+`min_cols=2` restores the earlier width threshold. Leading blank rows
+contribute to the source offset even beyond the header scan window.
+
 ::: messy_xlsx.read_all_sheets
 
 ::: messy_xlsx.analyze_excel
@@ -59,6 +84,16 @@ as `MessyTable` objects through `MessySheet.tables`.
 ::: messy_xlsx.MultiSheetParser
 
 ::: messy_xlsx.MultiSheetOptions
+
+## Formula diagnostics
+
+`formula_cache_counts(file_path, sheets=None)` scans saved OOXML formula results
+without evaluating expressions. It accepts a path or binary stream and returns
+a mapping from sheet name to the counts of rows with saved and missing results.
+A row with both contributes once to each count. A saved zero counts as present.
+A sheet selection avoids reading unrelated worksheet XML.
+
+::: messy_xlsx.formula_cache_counts
 
 ## Configuration
 
@@ -101,8 +136,9 @@ as `MessyTable` objects through `MessySheet.tables`.
 ### `sanitize_column_name(name, max_length=300)`
 
 Sanitizes any value into a lowercase, BigQuery-compatible column name. It is
-available directly from `messy_xlsx` and returns `"unnamed"` for an empty or
-null-like header.
+available directly from `messy_xlsx`. The default fallback for an empty or
+null-like header is `"unnamed"`. A custom `max_length` applies to fallback
+names too. Zero or negative limits raise `ValueError`.
 
 ```python
 from messy_xlsx import sanitize_column_name

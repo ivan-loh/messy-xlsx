@@ -72,6 +72,8 @@ class StructureInfo:
     suggested_skip_rows: int = 0
     suggested_skip_footer: int = 0
     suggested_overrides: dict[str, Any] = field(default_factory=dict)
+    is_empty: bool = False
+    is_pivot: bool = False
 
 
 @dataclass
@@ -90,8 +92,9 @@ class TableInfo:
     @property
     def row_count(self) -> int:
         """Number of data rows (excluding header)."""
-        header_offset = 1 if self.has_header else 0
-        return self.end_row - self.start_row + 1 - header_offset
+        if self.has_header:
+            return self.end_row - (self.header_row or self.start_row)
+        return self.end_row - self.start_row + 1
 
     @property
     def column_count(self) -> int:
@@ -204,6 +207,18 @@ class SheetConfig:
 # ============================================================================
 
 
+EXCEL_ERRORS = {
+    "#DIV/0!",
+    "#N/A",
+    "#NAME?",
+    "#NULL!",
+    "#NUM!",
+    "#REF!",
+    "#VALUE!",
+    "#GETTING_DATA",
+}
+
+
 @dataclass
 class CellValue:
     """Represents a single cell's value with metadata."""
@@ -227,9 +242,11 @@ class CellValue:
     @property
     def is_error(self) -> bool:
         """True if cell contains an Excel error value."""
-        if isinstance(self.value, str):
-            return self.value.startswith("#") and self.value.endswith("!")
-        return False
+        return self.data_type == DataType.ERROR or (
+            self.data_type == DataType.EMPTY
+            and isinstance(self.value, str)
+            and self.value in EXCEL_ERRORS
+        )
 
     def __repr__(self) -> str:
         if self.formula:

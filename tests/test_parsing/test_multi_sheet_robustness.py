@@ -4,6 +4,8 @@ import tempfile
 from pathlib import Path
 
 import openpyxl
+import pandas as pd
+import pyarrow as pa
 import pytest
 
 from messy_xlsx.multi_sheet import (
@@ -264,28 +266,26 @@ class TestMixedTypeHandling:
         sheets = read_all_sheets(plant_column_xlsx)
         df = sheets["Data"]
 
-        # All Plant values should be same type (column name is lowercase)
-        types = {type(v).__name__ for v in df["plant"].dropna()}
-        assert len(types) == 1, f"Mixed types found: {types}"
+        assert df["plant"].tolist() == ["1&3", "3", "1&3", "3", "1"]
 
     def test_status_column_text_zero_mix(self, status_column_xlsx):
         """Test that 'ON HOLD', 'X', and 0 become consistent types."""
         sheets = read_all_sheets(status_column_xlsx)
         df = sheets["Data"]
 
-        # Track_Date should have consistent types (column name is lowercase)
-        types = {type(v).__name__ for v in df["track_date"].dropna()}
-        assert len(types) == 1, f"Mixed types found: {types}"
+        assert df["track_date"].tolist() == ["ON HOLD", "X", "0", "BUY OFF", "CMM"]
 
     def test_numeric_string_preserved(self, numeric_string_column_xlsx):
         """Test that '0' stays string when mixed with text."""
         sheets = read_all_sheets(numeric_string_column_xlsx)
         df = sheets["Data"]
 
-        # Mat_Status should all be strings (not partial float conversion, column name is lowercase)
-        types = {type(v).__name__ for v in df["mat_status"].dropna()}
-        assert len(types) == 1
-        assert "str" in types, "Should preserve as strings"
+        assert df["mat_status"].tolist() == [
+            "0",
+            "MAT PR24070163 - 12.07 IN",
+            "0",
+            "MAT PR25030467 20.03 - IN 26.03",
+        ]
 
 
 # ============================================================================
@@ -323,11 +323,11 @@ class TestHeaderDetectionEdgeCases:
         sheets = read_all_sheets(date_in_data_xlsx)
         df = sheets["Data"]
 
-        # Should have correct headers (column names are lowercase)
-        assert "date" in df.columns
-        assert "event" in df.columns
-        # Should have all data rows
-        assert len(df) == 3
+        assert df.to_dict("list") == {
+            "date": list(pd.date_range("2025-01-01", periods=3)),
+            "event": ["Sale", "Return", "Sale"],
+            "value": [1000, -50, 2000],
+        }
 
 
 # ============================================================================
@@ -343,27 +343,26 @@ class TestColumnNameCleaning:
         sheets = read_all_sheets(trailing_spaces_xlsx)
         df = sheets["Data"]
 
-        # No spaces in column names
-        for col in df.columns:
-            assert " " not in col, f"Column '{col}' has spaces"
+        assert list(df.columns) == ["name", "value", "status", "balance_qty"]
 
     def test_double_spaces_handled(self, trailing_spaces_xlsx):
         """Test 'Balance  Qty.' with double space becomes valid name."""
         sheets = read_all_sheets(trailing_spaces_xlsx)
         df = sheets["Data"]
 
-        # Should have a balance_qty column (spaces replaced, lowercase)
-        balance_cols = [c for c in df.columns if "balance" in c]
-        assert len(balance_cols) == 1
+        assert df["balance_qty"].tolist() == [50, 25]
 
     def test_concatenated_keys_preserved(self, concatenated_key_xlsx):
         """Test that complex keys in data are preserved."""
         sheets = read_all_sheets(concatenated_key_xlsx)
         df = sheets["Data"]
 
-        # CompositeKey column should exist and have data (camelCase -> snake_case)
-        assert "composite_key" in df.columns
-        assert "TP04820011024-404 REV C.05" in df["composite_key"].values
+        source = openpyxl.load_workbook(concatenated_key_xlsx, read_only=True)
+        try:
+            keys = [row[0] for row in source.active.iter_rows(min_row=2, values_only=True)]
+        finally:
+            source.close()
+        assert df["composite_key"].tolist() == keys
 
 
 # ============================================================================
@@ -379,20 +378,19 @@ class TestSparseDataHandling:
         sheets = read_all_sheets(sparse_columns_xlsx)
         df = sheets["Data"]
 
-        # Empty1 and Empty2 should be dropped
-        assert "Empty1" not in df.columns
-        assert "Empty2" not in df.columns
+        assert list(df.columns) == ["id", "name", "value", "status"]
 
     def test_data_columns_preserved(self, sparse_columns_xlsx):
         """Test that columns with data are preserved."""
         sheets = read_all_sheets(sparse_columns_xlsx)
         df = sheets["Data"]
 
-        # Column names are lowercase
-        assert "id" in df.columns
-        assert "name" in df.columns
-        assert "value" in df.columns
-        assert "status" in df.columns
+        assert df.to_dict("list") == {
+            "id": [1, 2, 3],
+            "name": ["A", "B", "C"],
+            "value": [100, 200, 300],
+            "status": ["OK", "OK", "FAIL"],
+        }
 
 
 # ============================================================================
@@ -408,16 +406,16 @@ class TestDataIntegrity:
         sheets = read_all_sheets(plant_column_xlsx)
         df = sheets["Data"]
 
-        # ID should still be readable (column name is lowercase)
-        assert "001" in df["id"].values or 1 in df["id"].values
+        assert df["id"].tolist() == [1, 2, 3, 4, 5]
+        raw = read_all_sheets(plant_column_xlsx, normalize_numbers=False)
+        assert raw["Data"]["id"].tolist() == [f"{n:03d}" for n in range(1, 6)]
 
     def test_special_characters_in_data_preserved(self, concatenated_key_xlsx):
         """Test that special chars in data (not headers) are preserved."""
         sheets = read_all_sheets(concatenated_key_xlsx)
         df = sheets["Data"]
 
-        # Part numbers with dashes and spaces should be intact (column name is lowercase)
-        assert any("-" in str(v) for v in df["part_no"].values)
+        assert df["part_no"].tolist() == ["1024-404 REV C.0", "1002554 REV G", "C208S88002 REV 01"]
 
     def test_row_count_correct_after_header_skip(self, deep_header_xlsx):
         """Test correct row count after skipping metadata."""
@@ -442,17 +440,20 @@ class TestBigQueryCompatibility:
         """Verify no column has mixed types."""
         sheets = read_all_sheets(plant_column_xlsx)
 
-        for name, df in sheets.items():
-            for col in df.columns:
-                if df[col].dtype == object:
-                    types = {type(v).__name__ for v in df[col].dropna()}
-                    assert len(types) <= 1, f"{name}.{col} has mixed types: {types}"
+        table = pa.Table.from_pandas(sheets["Data"], preserve_index=False)
+        assert table.to_pydict() == {
+            "id": list(range(1, 6)),
+            "name": [f"Item {letter}" for letter in "ABCDE"],
+            "plant": ["1&3", "3", "1&3", "3", "1"],
+        }
 
     def test_column_names_alphanumeric(self, trailing_spaces_xlsx):
         """Verify column names are alphanumeric + underscore only."""
         sheets = read_all_sheets(trailing_spaces_xlsx)
 
-        for _name, df in sheets.items():
+        assert sheets
+        for df in sheets.values():
+            assert df.shape[1] > 0
             for col in df.columns:
                 clean = col.replace("_", "")
                 assert clean.isalnum(), f"Column '{col}' invalid for BigQuery"
@@ -471,6 +472,7 @@ class TestBigQueryCompatibility:
         sheets = read_all_sheets(file_path)
         df = sheets["Data"]
 
+        assert df.shape == (1, 3)
         for col in df.columns:
             assert not col[0].isdigit(), f"Column '{col}' starts with digit"
 
@@ -487,17 +489,26 @@ class TestMultipleSheetsCombined:
         """Test all sheets in file have consistent types."""
         sheets = read_all_sheets(deep_header_xlsx)
 
-        for name, df in sheets.items():
-            for col in df.columns:
-                if df[col].dtype == object:
-                    types = {type(v).__name__ for v in df[col].dropna()}
-                    assert len(types) <= 1, f"{name}.{col} mixed: {types}"
+        assert {
+            name: pa.Table.from_pandas(df, preserve_index=False).to_pydict()
+            for name, df in sheets.items()
+        } == {
+            "DeepHeader": {
+                "po_no": ["PO001", "PO002"],
+                "item": ["Widget", "Gadget"],
+                "qty": [10, 5],
+                "price": [99.99, 149.99],
+            },
+            "ShallowHeader": {"id": [1, 2], "name": ["Alpha", "Beta"], "value": [100, 200]},
+        }
 
     def test_all_sheets_clean_columns(self, deep_header_xlsx):
         """Test all sheets have clean column names."""
         sheets = read_all_sheets(deep_header_xlsx)
 
-        for _name, df in sheets.items():
+        assert sheets
+        for df in sheets.values():
+            assert df.shape[1] > 0
             for col in df.columns:
                 assert " " not in col
                 assert "/" not in col

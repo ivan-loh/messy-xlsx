@@ -1,11 +1,14 @@
 """Tests for error handling with formulas and Excel errors."""
 
+import csv
 import logging
+import sys
+from unittest.mock import Mock
 
 import openpyxl
 import pytest
 
-from messy_xlsx import MessyWorkbook
+from messy_xlsx import MessyWorkbook, SheetConfig
 from messy_xlsx.exceptions import FileError
 from messy_xlsx.formulas import FormulaConfig, FormulaEvaluationMode
 
@@ -20,25 +23,31 @@ class TestFormulaErrors:
         wb = openpyxl.Workbook()
         ws = wb.active
         ws.append(["Error Type", "Formula", "Result"])
-        ws.append(["DIV/0", "=1/0", None])
-        ws.append(["N/A", "=NA()", None])
-        ws.append(["NAME", "=UNKNOWNFUNC()", None])
-        ws.append(["NULL", "=A1 B1", None])
-        ws.append(["NUM", "=SQRT(-1)", None])
-        ws.append(["REF", "=A1000000", None])
-        ws.append(["VALUE", '=1+"text"', None])
+        cases = [
+            ("DIV/0", "=1/0", "#DIV/0!"),
+            ("N/A", "=NA()", "#N/A"),
+            ("NAME", "=UNKNOWNFUNC()", "#NAME?"),
+            ("NULL", "=A1 B1", "#NULL!"),
+            ("NUM", "=SQRT(-1)", "#NUM!"),
+            ("REF", "=A1000000", "#REF!"),
+            ("VALUE", '=1+"text"', "#VALUE!"),
+        ]
+        for case in cases:
+            ws.append(case)
         wb.save(file_path)
         wb.close()
 
         config = FormulaConfig(mode=FormulaEvaluationMode.CACHED_ONLY)
-
         with MessyWorkbook(file_path, formula_config=config) as mwb:
-            df = mwb.to_dataframe()
-            # Should handle errors gracefully — some rows may be dropped
-            # during normalization (missing value cleanup), but we should
-            # get at least some data rows back
-            assert len(df) >= 1
-            assert "error_type" in df.columns
+            frame = mwb.to_dataframe(
+                config=SheetConfig(normalize=False, sanitize_column_names=False)
+            )
+            assert frame["Error Type"].tolist() == [label for label, _, _ in cases]
+            assert frame[["Formula", "Result"]].isna().all().all()
+            for row, (_, expression, error) in enumerate(cases, start=2):
+                cell = mwb.get_cell("Sheet", row, 2)
+                assert cell.formula == expression and cell.value is None
+                assert mwb.get_cell("Sheet", row, 3).value == error
 
 
 class TestCircularReferences:
@@ -58,9 +67,10 @@ class TestCircularReferences:
         config = FormulaConfig(mode=FormulaEvaluationMode.CACHED_ONLY)
 
         with MessyWorkbook(file_path, formula_config=config) as mwb:
-            # Should not crash
-            df = mwb.to_dataframe()
-            assert df is not None
+            first = mwb.get_cell("Sheet", 1, 1)
+            second = mwb.get_cell("Sheet", 1, 2)
+            assert (first.formula, second.formula) == ("=B1", "=A1")
+            assert first.value is second.value is None
 
 
 class TestComplexFormulas:
@@ -79,11 +89,14 @@ class TestComplexFormulas:
         wb.close()
 
         with MessyWorkbook(file_path) as mwb:
-            df = mwb.to_dataframe()
-            assert len(df) == 1
+            df = mwb.to_dataframe(config=SheetConfig(evaluate_formulas=False))
+            assert df.to_dict("list") == {
+                "value": [10],
+                "formula": ['=IF(A2>5,IF(A2>8,"High","Medium"),"Low")'],
+            }
 
-    def test_array_formulas(self, temp_dir):
-        """Test array formulas if supported."""
+    def test_range_formulas(self, temp_dir):
+        """Keep the range expression and surrounding empty cells."""
         file_path = temp_dir / "array.xlsx"
 
         wb = openpyxl.Workbook()
@@ -97,8 +110,10 @@ class TestComplexFormulas:
         wb.close()
 
         with MessyWorkbook(file_path) as mwb:
-            df = mwb.to_dataframe()
-            assert len(df) >= 1
+            df = mwb.to_dataframe(config=SheetConfig(evaluate_formulas=False))
+            assert df["data"].tolist() == [1, 2, 3, 4]
+            assert df["sum"].iloc[0] == "=SUM(A2:A5)"
+            assert df["sum"].iloc[1:].isna().all()
 
 
 class TestFormulaEvaluationModes:
@@ -118,8 +133,8 @@ class TestFormulaEvaluationModes:
         config = FormulaConfig(mode=FormulaEvaluationMode.DISABLED)
 
         with MessyWorkbook(file_path, formula_config=config) as mwb:
-            df = mwb.to_dataframe()
-            assert len(df) == 1
+            cell = mwb.get_cell("Sheet", 2, 3)
+            assert cell.value == cell.formula == "=A2+B2"
 
     def test_cached_only_mode(self, temp_dir):
         """Test using only cached formula values."""
@@ -136,8 +151,9 @@ class TestFormulaEvaluationModes:
         config = FormulaConfig(mode=FormulaEvaluationMode.CACHED_ONLY)
 
         with MessyWorkbook(file_path, formula_config=config) as mwb:
-            df = mwb.to_dataframe()
-            assert len(df) == 1
+            cell = mwb.get_cell("Sheet", 2, 2)
+            assert cell.formula == "=A2*2"
+            assert cell.value is None
 
 
 class TestExceptionSerialization:
@@ -238,7 +254,7 @@ class TestExceptionSerialization:
 class TestUnsupportedFunctions:
     """Test handling of unsupported Excel functions."""
 
-    def test_unsupported_function_placeholder(self, temp_dir):
+    def test_unsupported_function_placeholder(self, temp_dir, monkeypatch):
         """Test unsupported function returns placeholder."""
         file_path = temp_dir / "unsupported.xlsx"
 
@@ -249,6 +265,8 @@ class TestUnsupportedFunctions:
         wb.save(file_path)
         wb.close()
 
+        monkeypatch.setitem(sys.modules, "xlcalculator", None)
+        monkeypatch.setitem(sys.modules, "formulas", None)
         config = FormulaConfig(
             mode=FormulaEvaluationMode.CACHED_WITH_FALLBACK,
             raise_on_unsupported=False,
@@ -256,99 +274,50 @@ class TestUnsupportedFunctions:
         )
 
         with MessyWorkbook(file_path, formula_config=config) as mwb:
-            df = mwb.to_dataframe()
-            assert len(df) == 1
-
-
-# ============================================================================
-# Phase 4 — Exception narrowing & debug logging tests
-# ============================================================================
-
-
-class TestFormulaLoadLogging:
-    """Test that formula engine load failures emit debug logs."""
-
-    def test_formula_load_failure_logs_debug(self, temp_dir, caplog):
-        """Formula engine load failure should log debug, not silently pass."""
-        file_path = temp_dir / "simple.xlsx"
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.append(["A", "B"])
-        ws.append([1, 2])
-        wb.save(file_path)
-        wb.close()
-
-        # Use FULL_EVALUATION mode so the engine tries to load
-        config = FormulaConfig(mode=FormulaEvaluationMode.ALWAYS_EVALUATE)
-
-        with (
-            caplog.at_level(logging.DEBUG, logger="messy_xlsx.workbook"),
-            MessyWorkbook(file_path, formula_config=config) as mwb,
-        ):
-            df = mwb.to_dataframe()
-            assert df is not None
-
-        # If the formula engine is NOT available (no xlcalculator/formulas),
-        # the load won't even be attempted, so no debug log.
-        # If available but fails, we should see a debug log.
-        # Either outcome is fine — no crash is the key assertion.
-
-
-class TestGetCellWithoutWorkbook:
-    """Test that get_cell raises FileError instead of bare assert."""
-
-    def test_get_cell_raises_file_error_when_wb_not_loaded(self, temp_dir):
-        """Accessing cell without workbook should raise FileError, not AssertionError."""
-        file_path = temp_dir / "simple.xlsx"
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.append(["Header"])
-        ws.append(["Data"])
-        wb.save(file_path)
-        wb.close()
-
-        with MessyWorkbook(file_path) as mwb:
-            # Force _wb to None to simulate unloaded state
-            mwb._wb = None
-            # _ensure_workbook will reload it, so we need to bypass it
-            # Instead, test the guard directly by calling get_cell
-            # which calls _ensure_workbook first (which will reload)
-            # So let's test the guard by patching _ensure_workbook
-            original_ensure = mwb._ensure_workbook
-            mwb._ensure_workbook = lambda: None  # type: ignore[assignment]
-            mwb._wb = None
-
-            with pytest.raises(FileError, match="Workbook not loaded"):
-                mwb.get_cell("Sheet", 1, 1)
-
-            # Restore
-            mwb._ensure_workbook = original_ensure  # type: ignore[assignment]
-
-
-class TestFormulaEvalLogging:
-    """Test that formula evaluation failures emit debug logs."""
-
-    def test_formula_eval_failure_logs_debug(self, temp_dir, caplog):
-        """Formula eval failure should log debug, not silently pass."""
-        file_path = temp_dir / "formula_eval.xlsx"
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.append(["Value", "Formula"])
-        ws["A2"] = 10
-        ws["B2"] = "=A2*2"
-        wb.save(file_path)
-        wb.close()
-
-        config = FormulaConfig(mode=FormulaEvaluationMode.ALWAYS_EVALUATE)
-
-        with (
-            caplog.at_level(logging.DEBUG, logger="messy_xlsx.workbook"),
-            MessyWorkbook(file_path, formula_config=config) as mwb,
-        ):
-            # get_cell triggers formula evaluation
             cell = mwb.get_cell("Sheet", 2, 2)
-            # The cell should have a value (either evaluated or cached)
-            assert cell is not None
+            assert cell.value == "#UNSUPPORTED"
+            assert cell.formula == '=WEBSERVICE("url")'
+
+
+@pytest.mark.parametrize("failure", ["load", "evaluation"])
+def test_formula_failure_logs_debug_and_preserves_cache(
+    tmp_path, caplog, monkeypatch, failure, set_formula_cache
+):
+    path = tmp_path / "formula.xlsx"
+    wb = openpyxl.Workbook()
+    wb.active["B2"] = "=A2*2"
+    wb.save(path)
+    wb.close()
+    set_formula_cache(path, "B2", "A2*2", 81)
+
+    engine = Mock(is_available=True)
+    engine.evaluate.return_value = 94
+    if failure == "load":
+        engine.load_workbook.side_effect = OSError("model load unavailable")
+    else:
+        engine.evaluate.side_effect = ValueError("model evaluation unavailable")
+    monkeypatch.setattr("messy_xlsx.workbook.FormulaEngine", lambda config: engine)
+    config = FormulaConfig(mode=FormulaEvaluationMode.ALWAYS_EVALUATE)
+    with (
+        caplog.at_level(logging.DEBUG, logger="messy_xlsx.workbook"),
+        MessyWorkbook(path, formula_config=config) as workbook,
+    ):
+        cell = workbook.get_cell("Sheet", 2, 2)
+    engine.load_workbook.assert_called_once_with(path)
+    engine.evaluate.assert_called_once_with("Sheet", 2, 2, 81)
+    assert cell.value == (94 if failure == "load" else 81)
+    assert cell.formula == "=A2*2"
+    assert any(
+        record.levelno == logging.DEBUG and f"model {failure} unavailable" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_get_cell_requires_workbook(sample_xlsx, monkeypatch):
+    with MessyWorkbook(sample_xlsx) as workbook:
+        monkeypatch.setattr(workbook, "_ensure_workbook", lambda: None)
+        with pytest.raises(FileError, match="Workbook not loaded"):
+            workbook.get_cell("Data", 1, 1)
 
 
 class TestCsvMetadataDetectionLogging:
@@ -356,7 +325,6 @@ class TestCsvMetadataDetectionLogging:
 
     def test_malformed_csv_logs_debug_on_metadata_detect(self, temp_dir, caplog):
         """Metadata detection on malformed CSV should log debug."""
-        # Create a file that will fail pd.read_csv
         bad_file = temp_dir / "bad.csv"
         bad_file.write_bytes(b"\x00\x01\x02\xff\xfe" * 100)
 
@@ -368,120 +336,75 @@ class TestCsvMetadataDetectionLogging:
             result = detector.detect_skip_rows(bad_file, "utf-8", ",")
 
         assert result == 0
+        assert any("metadata" in msg and "utf-8" in msg for msg in caplog.messages)
 
-    def test_malformed_text_logs_debug_on_metadata_detect(self, caplog):
+    def test_malformed_text_logs_debug_on_metadata_detect(self, caplog, monkeypatch):
         """Metadata detection on malformed text should log debug."""
         from messy_xlsx.parsing.csv_handler import MetadataRowDetector
 
         detector = MetadataRowDetector()
 
-        # Very short text that might cause EmptyDataError
+        monkeypatch.setattr(csv, "reader", Mock(side_effect=csv.Error("invalid sample")))
         with caplog.at_level(logging.DEBUG, logger="messy_xlsx.parsing.csv_handler"):
-            result = detector.detect_skip_rows_from_text("", ",")
+            result = detector.detect_skip_rows_from_text("a,b", ",")
 
-        # Should return 0 gracefully (empty data → no rows to analyze)
         assert result == 0
+        assert any("invalid sample" in msg for msg in caplog.messages)
 
 
-class TestLocaleDetectorNarrowedException:
-    """Test that locale detector handles cell access errors gracefully."""
+@pytest.mark.parametrize("error", [AttributeError, IndexError, TypeError])
+def test_locale_detector_skips_broken_cells(caplog, error):
+    from messy_xlsx.detection.locale_detector import LocaleDetector
 
-    def test_handles_attribute_error_on_cell(self, caplog):
-        """Locale detector should handle cells that raise AttributeError."""
-        from messy_xlsx.detection.locale_detector import LocaleDetector
-
-        # Create a mock worksheet-like object that raises on cell access
-        class BrokenWorksheet:
-            def cell(self, row, col):
-                raise AttributeError("broken cell")
-
-        detector = LocaleDetector()
-        with caplog.at_level(logging.DEBUG, logger="messy_xlsx.detection.locale_detector"):
-            result = detector.detect(BrokenWorksheet())  # type: ignore[arg-type]
-
-        # Should return default US locale, not crash
-        assert result.locale == "en_US"
-        assert result.decimal_separator == "."
-
-    def test_handles_index_error_on_cell(self, caplog):
-        """Locale detector should handle cells that raise IndexError."""
-        from messy_xlsx.detection.locale_detector import LocaleDetector
-
-        class IndexErrorWorksheet:
-            def cell(self, row, col):
-                raise IndexError("cell out of range")
-
-        detector = LocaleDetector()
-        with caplog.at_level(logging.DEBUG, logger="messy_xlsx.detection.locale_detector"):
-            result = detector.detect(IndexErrorWorksheet())  # type: ignore[arg-type]
-
-        assert result.locale == "en_US"
+    worksheet = Mock()
+    worksheet.cell.side_effect = error("invalid cell")
+    with caplog.at_level(logging.DEBUG, logger="messy_xlsx.detection.locale_detector"):
+        result = LocaleDetector().detect(worksheet, {"end_row": 1, "end_col": 1})
+    assert result.locale == "en_US"
+    assert result.decimal_separator == "."
+    assert any("invalid cell" in msg for msg in caplog.messages)
 
 
-class TestXlsxHandlerSheetNameFallback:
-    """Test that XLSX handler sheet name fallback logs debug."""
+def test_sheet_names_use_openpyxl_when_calamine_fails(tmp_path, caplog, monkeypatch):
+    from messy_xlsx.parsing.xlsx_handler import XLSXHandler
 
-    def test_corrupted_xlsx_falls_back_to_openpyxl(self, temp_dir, caplog):
-        """When fastexcel fails, should log and fall back to openpyxl."""
-        # Create a valid xlsx file to test the normal path
-        file_path = temp_dir / "normal.xlsx"
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.title = "TestSheet"
-        ws.append(["data"])
-        wb.save(file_path)
-        wb.close()
+    path = tmp_path / "names.xlsx"
+    wb = openpyxl.Workbook()
+    wb.active.title = "First"
+    wb.create_sheet("東京")
+    wb.save(path)
+    wb.close()
 
-        from messy_xlsx.parsing.xlsx_handler import XLSXHandler
-
-        handler = XLSXHandler()
-
-        with caplog.at_level(logging.DEBUG, logger="messy_xlsx.parsing.xlsx_handler"):
-            names = handler.get_sheet_names(file_path)
-
-        # Should successfully get sheet names (via fastexcel or openpyxl fallback)
-        assert "TestSheet" in names
+    loader = Mock(side_effect=ValueError("invalid native metadata"))
+    monkeypatch.setattr("messy_xlsx.parsing.xlsx_handler.load_calamine_workbook", loader)
+    with caplog.at_level(logging.DEBUG, logger="messy_xlsx.parsing.xlsx_handler"):
+        assert XLSXHandler().get_sheet_names(path) == ["First", "東京"]
+    loader.assert_called_once()
+    assert any("invalid native metadata" in msg for msg in caplog.messages)
 
 
-class TestNarrowedExceptionCoverage:
-    """Verify no broad 'except Exception: pass' patterns remain."""
+def test_merge_and_visibility_metadata_are_independent(tmp_path):
+    path = tmp_path / "metadata.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws["A1"] = "ordinary"
+    ws["B2"] = "merged"
+    ws.merge_cells("B2:D2")
+    ws.column_dimensions.group("C", "D", hidden=True)
+    ws.row_dimensions[3].hidden = True
+    wb.save(path)
+    wb.close()
 
-    def test_is_cell_merged_handles_attribute_error(self, temp_dir):
-        """_is_cell_merged should handle AttributeError gracefully."""
-        file_path = temp_dir / "simple.xlsx"
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.append(["data"])
-        wb.save(file_path)
-        wb.close()
-
-        with MessyWorkbook(file_path) as mwb:
-            mwb._ensure_workbook()
-            ws = mwb._wb["Sheet"]
-            # Normal case: should not raise
-            result = mwb._is_cell_merged(ws, 1, 1)
-            assert result is False
-
-            # Edge case: object without merged_cells attribute
-            result = mwb._is_cell_merged(object(), 1, 1)
-            assert result is False
-
-    def test_is_cell_hidden_handles_attribute_error(self, temp_dir):
-        """_is_cell_hidden should handle AttributeError gracefully."""
-        file_path = temp_dir / "simple.xlsx"
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.append(["data"])
-        wb.save(file_path)
-        wb.close()
-
-        with MessyWorkbook(file_path) as mwb:
-            mwb._ensure_workbook()
-            ws = mwb._wb["Sheet"]
-            # Normal case: should not raise
-            result = mwb._is_cell_hidden(ws, 1, 1)
-            assert result is False
-
-            # Edge case: object without row_dimensions
-            result = mwb._is_cell_hidden(object(), 1, 1)
-            assert result is False
+    with MessyWorkbook(path) as workbook:
+        for row, col, merged, hidden in [
+            (1, 1, False, False),
+            (2, 2, True, False),
+            (2, 4, True, True),
+            (3, 1, False, True),
+        ]:
+            cell = workbook.get_cell("Sheet", row, col)
+            assert cell.is_merged is merged
+            assert cell.is_hidden is hidden
+        # Metadata is optional on some worksheet objects.
+        assert workbook._is_cell_merged(object(), 1, 1) is False
+        assert workbook._is_cell_hidden(object(), 1, 1) is False

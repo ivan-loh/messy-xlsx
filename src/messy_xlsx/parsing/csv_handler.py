@@ -4,17 +4,20 @@
 # Imports
 # ============================================================================
 
+import codecs
 import csv
 import io
 import logging
 import re
-from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
+from statistics import mode
+from typing import BinaryIO
 
-import numpy as np
 import pandas as pd
 
 from messy_xlsx._source import SourceHandle
+from messy_xlsx.detection.format_detector import mask_quoted_fields
 from messy_xlsx.exceptions import FormatError
 from messy_xlsx.parsing.base_handler import (
     FileSource,
@@ -30,11 +33,11 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_NA_VALUES = ["", "NA", "N/A", "n/a", "null", "NULL", "None", "#N/A"]
 
-ENCODING_FALLBACKS = ["latin-1", "windows-1252", "iso-8859-1"]
+ENCODING_FALLBACKS = ["windows-1252", "latin-1"]
 
 METADATA_PATTERNS = [
     r"(?i)printed\s*(date)?",
-    r"(?i)report\s*(date|name|:)",
+    r"(?i)\breport(?:\s*(?:date|name|:)|\s*$)",
     r"(?i)generated\s*(on|at|:)?",
     r"(?i)exported",
     r"(?i)^date\s*:",
@@ -47,143 +50,28 @@ METADATA_PATTERNS = [
 # ============================================================================
 
 
-@dataclass
-class _RowProfile:
-    """Profile of a row's characteristics for metadata detection."""
-
-    empty_ratio: float
-    numeric_ratio: float
-    avg_cell_length: float
-    has_metadata_pattern: bool
-    cell_count: int
-    is_empty: bool
-
-
 class MetadataRowDetector:
-    """
-    Detector for metadata/header rows in CSV files.
-
-    Uses statistical comparison to identify rows that don't match
-    the structure of typical data rows (e.g., report headers, dates).
-    """
-
-    def _profile_row(self, row: pd.Series) -> _RowProfile:
-        """Extract profile for a single row."""
-        cells = [v for v in row if pd.notna(v)]
-        non_empty = len([c for c in cells if str(c).strip()])
-        total = len(row)
-
-        if non_empty == 0:
-            return _RowProfile(1.0, 0, 0, False, 0, True)
-
-        numeric = sum(1 for c in cells if self._is_numeric(c))
-        lengths = [len(str(c)) for c in cells if str(c).strip()]
-        avg_len = float(np.mean(lengths)) if lengths else 0.0
-
-        row_text = " ".join(str(v) for v in row if pd.notna(v))
-        has_pattern = any(re.search(p, row_text) for p in METADATA_PATTERNS)
-
-        return _RowProfile(
-            empty_ratio=1 - (non_empty / total) if total > 0 else 1,
-            numeric_ratio=numeric / non_empty,
-            avg_cell_length=avg_len,
-            has_metadata_pattern=has_pattern,
-            cell_count=non_empty,
-            is_empty=False,
-        )
-
-    def _is_numeric(self, val: object) -> bool:
-        """Check if value is numeric."""
-        try:
-            float(str(val).replace(",", "").replace("%", ""))
-            return True
-        except (ValueError, TypeError):
-            return False
-
-    def _score_as_metadata(self, profile: _RowProfile, consensus: _RowProfile) -> float:
-        """Score how likely a row is metadata (0-1, higher = more likely)."""
-        if profile.is_empty:
-            return 1.0
-
-        score = 0.0
-
-        if profile.empty_ratio > consensus.empty_ratio + 0.3:
-            score += 0.35
-
-        if consensus.cell_count > 0 and profile.cell_count / consensus.cell_count < 0.4:
-            score += 0.35
-
-        if profile.has_metadata_pattern:
-            score += 0.4
-
-        return min(score, 1.0)
+    """Identify report preambles without forcing ragged rows into a DataFrame."""
 
     def detect_skip_rows(
         self,
-        file_path: Path,
+        file_path: str | Path | BinaryIO,
         encoding: str,
         delimiter: str,
         max_check: int = 15,
     ) -> int:
-        """
-        Detect how many metadata rows to skip at the start of a CSV.
-
-        Args:
-            file_path: Path to the CSV file
-            encoding: File encoding
-            delimiter: CSV delimiter
-            max_check: Maximum rows to analyze
-
-        Returns:
-            Number of rows to skip (0 if no metadata detected)
-        """
+        """Read a bounded sample of CSV records and count leading metadata rows."""
         try:
-            df = pd.read_csv(
-                file_path,
-                header=None,
-                nrows=max_check,
-                encoding=encoding,
-                delimiter=delimiter,
-                on_bad_lines="warn",
-                skip_blank_lines=False,
-            )
-        except (
-            pd.errors.ParserError,
-            pd.errors.EmptyDataError,
-            UnicodeDecodeError,
-            ValueError,
-            OSError,
-        ) as e:
-            logger.debug("Metadata detection failed for %s: %s", file_path, e)
-            return 0
-
-        if len(df) < 3:
-            return 0
-
-        profiles = [self._profile_row(df.iloc[i]) for i in range(len(df))]
-
-        data_profiles = [p for p in profiles[2:10] if not p.is_empty]
-        if not data_profiles:
-            return 0
-
-        consensus = _RowProfile(
-            empty_ratio=float(np.mean([p.empty_ratio for p in data_profiles])),
-            numeric_ratio=float(np.mean([p.numeric_ratio for p in data_profiles])),
-            avg_cell_length=float(np.mean([p.avg_cell_length for p in data_profiles])),
-            has_metadata_pattern=False,
-            cell_count=int(np.mean([p.cell_count for p in data_profiles])),
-            is_empty=False,
-        )
-
-        skip_rows = 0
-        for i in range(min(6, len(profiles))):
-            score = self._score_as_metadata(profiles[i], consensus)
-            if score >= 0.35:
-                skip_rows = i + 1
+            if isinstance(file_path, (str, Path)):
+                with open(file_path, encoding=encoding, newline="") as stream:
+                    sample = stream.read(65536)
             else:
-                break
-
-        return skip_rows
+                decoder = codecs.getincrementaldecoder(encoding)()
+                sample = decoder.decode(file_path.read(65536), final=False)
+        except (UnicodeDecodeError, ValueError, OSError) as exc:
+            logger.debug("Cannot sample CSV metadata: %s", exc)
+            return 0
+        return self.detect_skip_rows_from_text(sample, delimiter, max_check)
 
     def detect_skip_rows_from_text(
         self,
@@ -191,54 +79,35 @@ class MetadataRowDetector:
         delimiter: str,
         max_check: int = 15,
     ) -> int:
-        """Detect skip rows from text content (for file-like objects)."""
+        """Compare leading records with the typical number of populated fields."""
         try:
-            with io.StringIO(text_data) as text_stream:
-                df = pd.read_csv(
-                    text_stream,
-                    header=None,
-                    nrows=max_check,
-                    delimiter=delimiter,
-                    on_bad_lines="warn",
-                    skip_blank_lines=False,
-                )
-        except (
-            pd.errors.ParserError,
-            pd.errors.EmptyDataError,
-            UnicodeDecodeError,
-            ValueError,
-            OSError,
-        ) as e:
-            logger.debug("Metadata detection failed for text data: %s", e)
+            with io.StringIO(text_data) as stream:
+                rows = list(islice(csv.reader(stream, delimiter=delimiter), max_check))
+        except (csv.Error, ValueError) as exc:
+            logger.debug("Cannot read CSV metadata: %s", exc)
             return 0
 
-        if len(df) < 3:
+        if len(rows) < 3:
+            return 0
+        counts = [sum(bool(value.strip()) for value in row) for row in rows]
+        typical = [n for n in counts[2:10] if n]
+        if not typical:
             return 0
 
-        profiles = [self._profile_row(df.iloc[i]) for i in range(len(df))]
-
-        data_profiles = [p for p in profiles[2:10] if not p.is_empty]
-        if not data_profiles:
-            return 0
-
-        consensus = _RowProfile(
-            empty_ratio=float(np.mean([p.empty_ratio for p in data_profiles])),
-            numeric_ratio=float(np.mean([p.numeric_ratio for p in data_profiles])),
-            avg_cell_length=float(np.mean([p.avg_cell_length for p in data_profiles])),
-            has_metadata_pattern=False,
-            cell_count=int(np.mean([p.cell_count for p in data_profiles])),
-            is_empty=False,
-        )
-
-        skip_rows = 0
-        for i in range(min(6, len(profiles))):
-            score = self._score_as_metadata(profiles[i], consensus)
-            if score >= 0.35:
-                skip_rows = i + 1
-            else:
-                break
-
-        return skip_rows
+        typical_width = mode(typical)
+        for idx, row in enumerate(rows[:6]):
+            if not counts[idx]:
+                continue
+            # A full header may legitimately contain "Report Date" or
+            # "Printed Qty". Require evidence that it is a preamble.
+            text = " ".join(row).strip()
+            banner = counts[idx] == 1 and any(re.search(p, text) for p in METADATA_PATTERNS)
+            if banner and (typical_width > 1 or ":" in text):
+                continue
+            if len(row) < typical_width and counts[idx] == 1:
+                continue
+            return idx
+        return 0
 
 
 # ============================================================================
@@ -279,95 +148,94 @@ class CSVHandler(FormatHandler):
         options: ParseOptions,
     ) -> pd.DataFrame:
         """Parse from one repeatable source handle."""
-        is_stream = source.is_stream
-        file_desc = source.description
-        text_data = ""
-        file_path = source.path
-
-        if is_stream:
-            # Buffer-backed CSV work shares the handle's single immutable byte
-            # view across validation, detection, and parsing passes.
-            raw_data = source.read_bytes()
-
-            encoding = self._detect_encoding_from_bytes(raw_data, options.encoding)
-            delimiter = self._detect_delimiter_from_bytes(raw_data, encoding)
-
-            text_data = raw_data.decode(encoding, errors="ignore")
+        if source.path is None:
+            with source.open_binary() as stream:
+                sample = bytes(stream.read(10_000))
+            encoding = self._detect_encoding_from_bytes(sample, options.encoding)
+            delimiter = self._detect_delimiter_from_bytes(sample, encoding, options.skip_rows)
         else:
-            if file_path is None:
-                raise ValueError("Path-backed CSV source is missing its path")
-            encoding = self._detect_encoding(file_path, options.encoding)
-            delimiter = self._detect_delimiter(file_path, encoding)
+            encoding = self._detect_encoding(source.path, options.encoding)
+            delimiter = self._detect_delimiter(source.path, encoding, options.skip_rows)
 
-        # Auto-detect metadata rows to skip
-        skip_rows = options.skip_rows
-        if options.auto_detect_header and skip_rows == 0:
-            if is_stream:
-                skip_rows = self._detector.detect_skip_rows_from_text(text_data, delimiter)
-            else:
-                assert file_path is not None
-                skip_rows = self._detector.detect_skip_rows(
-                    file_path,
-                    encoding,
-                    delimiter,
-                )
-
-        na_values = options.na_values or DEFAULT_NA_VALUES
-
-        header = 0 if options.header_rows > 0 else None
-
-        engine = "python" if options.skip_footer > 0 else "c"
-        text_stream = io.StringIO(text_data) if is_stream else None
-        source_for_pandas = text_stream if text_stream is not None else file_path
-
-        try:
-            df = pd.read_csv(
-                source_for_pandas,
-                encoding=None if is_stream else encoding,  # Already decoded for StringIO
-                delimiter=delimiter,
-                skiprows=skip_rows if options.header_rows <= 1 else 0,
-                skipfooter=options.skip_footer,
-                nrows=options.max_rows,
-                na_values=na_values,
-                header=header,
-                engine=engine,
-                on_bad_lines="warn",  # Handle malformed rows gracefully
-            )
-        except UnicodeDecodeError as err:
-            if is_stream:
+        # Rewind for each pass. Let pandas decode buffered chunks rather than
+        # holding both a full decoded string and a StringIO copy of the CSV.
+        for candidate in dict.fromkeys([encoding, *ENCODING_FALLBACKS]):
+            try:
+                df = self._read_csv(source, options, candidate, delimiter)
+                break
+            except UnicodeDecodeError:
+                continue
+            except Exception as exc:
                 raise FormatError(
-                    "Cannot decode CSV data",
-                    file_path=file_desc,
+                    f"Cannot parse CSV file: {exc}",
+                    file_path=source.description,
                     detected_format="csv",
-                ) from err
-            assert file_path is not None
-            df = self._read_with_encoding_fallback(
-                file_path,
-                delimiter,
-                options,
-                na_values,
-            )
-        except Exception as e:
+                ) from exc
+        else:
             raise FormatError(
-                f"Cannot parse CSV file: {e}",
-                file_path=file_desc,
+                "Cannot read CSV with any encoding",
+                file_path=source.description,
                 detected_format="csv",
-            ) from e
-        finally:
-            if text_stream is not None:
-                text_stream.close()
+            )
 
         if options.header_rows > 1:
-            if options.skip_rows > 0:
-                df = df.iloc[options.skip_rows :]
-
+            if len(df) < options.header_rows:
+                raise FormatError(
+                    "CSV has fewer rows than requested headers", file_path=source.description
+                )
             df, columns = self._generate_column_names(df, options.header_rows)
             df.columns = columns
             df = df.reset_index(drop=True)
         elif options.header_rows == 0:
             df.columns = [f"col_{i}" for i in range(len(df.columns))]
 
+        if options.max_rows is not None:
+            df = df.iloc[: options.max_rows]
         return df
+
+    def _read_csv(
+        self,
+        source: SourceHandle,
+        options: ParseOptions,
+        encoding: str,
+        delimiter: str,
+    ) -> pd.DataFrame:
+        skip_rows = options.skip_rows
+        if options.auto_detect_header and skip_rows == 0:
+            with source.open_backend() as backend:
+                skip_rows = self._detector.detect_skip_rows(backend, encoding, delimiter)
+
+        # pandas does not support nrows and skipfooter in the same call.
+        limit = None if options.skip_footer else options.max_rows
+        if limit is not None and options.header_rows > 1:
+            limit += options.header_rows
+
+        # Once pandas infers an integer, normalization cannot restore padding.
+        # Generated and compound headers receive their names after the read,
+        # so defer number conversion to the pipeline for those hinted files.
+        dtype: type[str] | dict[str, type[str]] | None = None
+        if not options.infer_csv_numbers or (options.csv_text_columns and options.header_rows != 1):
+            dtype = str
+        elif options.csv_text_columns:
+            dtype = dict.fromkeys(options.csv_text_columns, str)
+
+        with source.open_backend() as backend:
+            return pd.read_csv(
+                backend,
+                encoding=encoding,
+                delimiter=delimiter,
+                skiprows=skip_rows,
+                skipfooter=options.skip_footer,
+                nrows=limit,
+                na_values=options.na_values or DEFAULT_NA_VALUES,
+                dtype=dtype,
+                # An over-wide first record can make pandas infer a row
+                # index, shifting every subsequent value under the wrong label.
+                index_col=False,
+                header=0 if options.header_rows == 1 else None,
+                engine="python" if options.skip_footer else "c",
+                on_bad_lines="warn",
+            )
 
     def _detect_encoding(self, file_path: Path, default: str) -> str:
         """Detect file encoding."""
@@ -391,15 +259,23 @@ class CSVHandler(FormatHandler):
         if raw_data.startswith(b"\xfe\xff"):
             return "utf-16-be"
 
+        if default and codecs.lookup(default).name != "utf-8":
+            return default
         try:
-            raw_data[:10000].decode("utf-8")
+            codecs.getincrementaldecoder("utf-8")().decode(raw_data[:10000], final=False)
             return "utf-8"
         except UnicodeDecodeError:
             pass
 
+        if any(0x80 <= byte <= 0x9F for byte in raw_data[:10000]):
+            try:
+                raw_data[:10000].decode("windows-1252")
+                return "windows-1252"
+            except UnicodeDecodeError:
+                pass
         return "latin-1"
 
-    def _detect_delimiter(self, file_path: Path, encoding: str) -> str:
+    def _detect_delimiter(self, file_path: Path, encoding: str, skip_rows: int = 0) -> str:
         """Detect CSV delimiter."""
         try:
             with open(file_path, encoding=encoding, errors="ignore") as f:
@@ -407,95 +283,99 @@ class CSVHandler(FormatHandler):
         except OSError:
             return ","
 
-        return self._detect_delimiter_from_text(sample)
+        return self._detect_delimiter_from_text(sample, skip_rows)
 
-    def _detect_delimiter_from_bytes(self, raw_data: bytes, encoding: str) -> str:
+    def _detect_delimiter_from_bytes(
+        self, raw_data: bytes, encoding: str, skip_rows: int = 0
+    ) -> str:
         """Detect delimiter from raw bytes."""
         try:
             sample = raw_data[:8192].decode(encoding, errors="ignore")
         except (UnicodeDecodeError, LookupError):
             return ","
 
-        return self._detect_delimiter_from_text(sample)
+        return self._detect_delimiter_from_text(sample, skip_rows)
 
-    def _detect_delimiter_from_text(self, sample: str) -> str:
+    def _detect_delimiter_from_text(self, sample: str, skip_rows: int = 0) -> str:
         """Detect delimiter from text sample."""
-        try:
-            sniffer = csv.Sniffer()
-            dialect = sniffer.sniff(sample)
-            return dialect.delimiter
-        except csv.Error:
-            pass
-
-        lines = sample.split("\n")[:10]
-        lines = [line for line in lines if line.strip()]
-
-        if not lines:
+        # A report banner can have no delimiters even when the records
+        # beneath it have a consistent width. Sniff the actual table.
+        lines = sample.splitlines()
+        if 0 < skip_rows < len(lines):
+            lines = lines[skip_rows:]
+        sample = "\n".join(lines).lstrip("\ufeff")
+        if not sample:
             return ","
 
-        delimiters = [",", "\t", ";", "|"]
-        best_delimiter = ","
-        best_score = 0.0
-
-        for delim in delimiters:
-            counts = [line.count(delim) for line in lines]
-
-            if not counts or counts[0] == 0:
+        # Compare a bounded set of logical records. Delimiters in quoted
+        # addresses and newlines in notes must not count as field boundaries.
+        best_delimiter = "\x00"
+        best_score = (False, 0, 0, 0)
+        unquoted = mask_quoted_fields(sample)
+        logical_lines = (
+            [line for line in unquoted.split("\n") if line] if unquoted != sample else []
+        )
+        for delim in (",", "\t", ";", "|"):
+            if delim not in unquoted:
                 continue
-
-            avg_count = sum(counts) / len(counts)
-            if len(counts) > 1:
-                variance = sum((c - avg_count) ** 2 for c in counts) / len(counts)
-            else:
-                variance = 0
-
-            score = avg_count / (variance + 1)
-
+            try:
+                with io.StringIO(sample) as stream:
+                    records = csv.reader(stream, delimiter=delim)
+                    rows = list(islice((row for row in records if row), 15))
+            except csv.Error:
+                continue
+            # A wrong dialect can split a quoted header at a comma that
+            # also appears outside quotes in a later record. Such a split
+            # yields more records or fields than the unquoted separators allow.
+            if logical_lines and (
+                len(rows) > len(logical_lines)
+                or any(
+                    len(row) > line.count(delim) + 1
+                    for row, line in zip(rows, logical_lines, strict=False)
+                )
+            ):
+                continue
+            # With the wrong separator, quoted newlines become extra records.
+            # Prefer a consistent table beginning at the header over a larger
+            # count of incidental matches below it.
+            consistent = (
+                len(rows) >= 2
+                and len(rows[0]) > 1
+                and all(len(row) == len(rows[0]) for row in rows[1:])
+            )
+            score = (consistent, *self._dialect_score(rows))
             if score > best_score:
                 best_score = score
                 best_delimiter = delim
-
         return best_delimiter
 
-    def _read_with_encoding_fallback(
-        self,
-        file_path: Path,
-        delimiter: str,
-        options: ParseOptions,
-        na_values: list[str],
-    ) -> pd.DataFrame:
-        """Try reading with fallback encodings."""
-        header = 0 if options.header_rows > 0 else None
-        engine = "python" if options.skip_footer > 0 else "c"
-        errors = []
-
-        for encoding in ENCODING_FALLBACKS:
-            try:
-                df = pd.read_csv(
-                    file_path,
-                    encoding=encoding,
-                    delimiter=delimiter,
-                    skiprows=options.skip_rows if options.header_rows <= 1 else 0,
-                    skipfooter=options.skip_footer,
-                    nrows=options.max_rows,
-                    na_values=na_values,
-                    header=header,
-                    engine=engine,
-                )
-                return df
-            except UnicodeDecodeError as e:
-                errors.append(f"{encoding}: {e}")
+    @staticmethod
+    def _dialect_score(rows: list[list[str]]) -> tuple[int, int, int]:
+        """Prefer consistent record widths and intact numeric fields."""
+        for index, header in enumerate(rows[:6]):
+            if len(header) < 2:
                 continue
-            except Exception as e:
-                errors.append(f"{encoding}: {e}")
-                continue
-
-        raise FormatError(
-            "Cannot read CSV with any encoding",
-            file_path=str(file_path),
-            detected_format="csv",
-            attempted_formats=[f"csv[{enc}]" for enc in ENCODING_FALLBACKS],
-        )
+            width = len(header)
+            matching = [row for row in rows[index + 1 :] if len(row) == width]
+            if index:
+                # A single-column file may contain decimal commas or repeated
+                # punctuation. Require evidence of a header below a banner.
+                labels = [v.strip() for v in header if v.strip()]
+                if (
+                    not matching
+                    or len(labels) < 2
+                    or not all(any(c.isalpha() for c in label) for label in labels)
+                ):
+                    continue
+                if any(a == b for a, b in zip(header, matching[0], strict=True) if a):
+                    continue
+            numbers = sum(
+                bool(re.fullmatch(r"[+-]?\d+(?:[.,]\d+)?", value.strip()))
+                for row in matching
+                for value in row
+            )
+            return len(matching) + 1, numbers, width
+        return 0, 0, 0
 
     def get_sheet_names(self, file_source: FileSource | SourceHandle) -> list[str]:
         """Get sheet names (always returns single element for CSV)."""

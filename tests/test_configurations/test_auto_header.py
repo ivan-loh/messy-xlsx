@@ -1,87 +1,78 @@
-"""Tests for auto header detection with configuration options.
+"""Public outcomes when a table moves inside a worksheet."""
 
-Converted from the repo-root test_auto_header.py script into proper pytest tests.
-"""
+from io import BytesIO
 
-from pathlib import Path
-
+import openpyxl
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from messy_xlsx import MessyWorkbook, SheetConfig
 
-SAMPLES_DIR = Path(__file__).parent.parent / "samples"
-BUDGET_FILE = SAMPLES_DIR / "budget_vs_actuals.xlsx"
+pytestmark = pytest.mark.contract
 
 
-@pytest.fixture
-def budget_file():
-    """Get the budget_vs_actuals sample file."""
-    if not BUDGET_FILE.exists():
-        pytest.skip(f"Sample file not found: {BUDGET_FILE}")
-    return BUDGET_FILE
+@settings(max_examples=12, deadline=None, derandomize=True)
+@given(
+    width=st.integers(2, 9),
+    banners=st.integers(0, 5),
+    gap=st.booleans(),
+    values=st.lists(st.integers(-5000, 5000), min_size=1, max_size=8),
+)
+def test_generated_headers_and_records_survive_shifting(width, banners, gap, values):
+    labels = [f"field_{col}" for col in range(width)]
+    records = [tuple(value + col for col in range(width)) for value in values]
+    stream = BytesIO()
+    book = openpyxl.Workbook()
+    sheet = book.active
+    for n in range(banners):
+        sheet.append([f"Inventory {n}"])
+    if gap:
+        sheet.append([])
+    sheet.append(labels)
+    for record in records:
+        sheet.append(record)
+    book.save(stream)
+    book.close()
+
+    for config in (
+        SheetConfig(),
+        SheetConfig(header_detection_mode="auto", header_fallback="error"),
+    ):
+        with MessyWorkbook(stream, sheet_config=config) as workbook:
+            structure = workbook.get_structure()
+            frame = workbook.to_dataframe()
+        assert structure.header_row == banners + int(gap) + 1
+        assert structure.metadata_rows == list(range(1, banners + 1))
+        assert structure.suggested_skip_rows == banners + int(gap)
+        assert list(frame.columns) == labels
+        assert list(frame.itertuples(index=False, name=None)) == records
 
 
-class TestAutoHeaderDetection:
-    """Test header detection across all modes."""
+@pytest.mark.parametrize("hidden", [False, True])
+@pytest.mark.parametrize("include_hidden", [False, True])
+def test_headers_use_physical_coordinates_before_visibility_filters(
+    tmp_path, hidden, include_hidden
+):
+    path = tmp_path / "visibility.xlsx"
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.append(["Inventory"])
+    sheet.append(["Department", "Quantity"])
+    sheet.append(["Sourcing", -10])
+    sheet.append(["Logistics", 0])
+    sheet.append(["Production", 33])
+    sheet.row_dimensions[1].hidden = hidden
+    sheet.row_dimensions[4].hidden = hidden
+    book.save(path)
+    book.close()
 
-    def test_smart_mode_default(self, budget_file):
-        """Smart mode (default) should detect headers with reasonable confidence."""
-        config = SheetConfig(auto_detect=True)
-
-        with MessyWorkbook(budget_file, sheet_config=config) as wb:
-            structure = wb.get_structure()
-
-            assert structure.header_row is not None
-            assert structure.header_confidence >= 0.5
-
-            df = wb.to_dataframe()
-            assert len(df) > 0
-            assert len(df.columns) > 0
-
-    def test_auto_mode_high_confidence(self, budget_file):
-        """Auto mode with high confidence threshold should still find headers."""
-        config = SheetConfig(
-            auto_detect=True,
-            header_detection_mode="auto",
-            header_confidence_threshold=0.8,
-        )
-
-        with MessyWorkbook(budget_file, sheet_config=config) as wb:
-            structure = wb.get_structure()
-
-            assert structure.header_row is not None
-
-            df = wb.to_dataframe()
-            assert len(df) > 0
-
-    def test_pattern_based_detection(self, budget_file):
-        """Pattern-based detection should boost confidence for matching headers."""
-        config = SheetConfig(
-            auto_detect=True,
-            header_detection_mode="auto",
-            header_patterns=[r".*budget.*", r".*actual.*", r".*variance.*"],
-        )
-
-        with MessyWorkbook(budget_file, sheet_config=config) as wb:
-            structure = wb.get_structure()
-
-            # Patterns should match, header row should be found
-            assert structure.header_row is not None
-            assert structure.header_confidence > 0.0
-
-            df = wb.to_dataframe()
-            assert len(df) > 0
-
-    def test_manual_mode_override(self, budget_file):
-        """Manual mode should use exact skip_rows/header_rows from config."""
-        config = SheetConfig(
-            skip_rows=2,
-            header_rows=1,
-            header_detection_mode="manual",
-        )
-
-        with MessyWorkbook(budget_file, sheet_config=config) as wb:
-            df = wb.to_dataframe()
-
-            assert len(df) > 0
-            assert len(df.columns) > 0
+    config = SheetConfig(include_hidden=include_hidden)
+    with MessyWorkbook(path, sheet_config=config) as workbook:
+        assert workbook.get_structure().header_row == 2
+        result = workbook.to_dataframe()
+    expected = [("Sourcing", -10), ("Logistics", 0), ("Production", 33)]
+    if hidden and not include_hidden:
+        del expected[1]
+    assert list(result.columns) == ["department", "quantity"]
+    assert list(result.itertuples(index=False, name=None)) == expected

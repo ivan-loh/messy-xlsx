@@ -5,6 +5,7 @@
 # ============================================================================
 
 from collections import OrderedDict
+from copy import deepcopy
 from pathlib import Path
 from threading import RLock
 from typing import Generic, TypeVar
@@ -41,6 +42,8 @@ class LRUCache(Generic[T]):
 
     def put(self, key: str, value: T) -> None:
         """Add or update value in cache."""
+        if self.maxsize <= 0:
+            return
         with self._lock:
             if key in self._cache:
                 self._cache.move_to_end(key)
@@ -97,16 +100,12 @@ class StructureCache:
         self,
         file_path: Path,
         sheet: str,
-        mtime: float | None = None,
         variant: str | None = None,
     ) -> str:
-        """Create cache key from file path, sheet, mtime, and analysis variant."""
-        if mtime is None:
-            try:
-                mtime = file_path.stat().st_mtime
-            except OSError:
-                mtime = 0.0
-        return f"{file_path.resolve()}:{sheet}:{mtime}:{variant or ''}"
+        """Distinguish replacements and rewrites even when the mtime is preserved."""
+        stat = file_path.stat()
+        identity = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        return f"{file_path.resolve()}:{(sheet, identity, variant or '')!r}"
 
     def get(
         self,
@@ -116,12 +115,13 @@ class StructureCache:
     ) -> StructureInfo | None:
         """Get cached structure info for a sheet."""
         try:
-            mtime = file_path.stat().st_mtime
+            key = self._make_key(file_path, sheet, variant)
         except OSError:
             return None
 
-        key = self._make_key(file_path, sheet, mtime, variant)
-        return self._cache.get(key)
+        # StructureInfo exposes mutable lists and table dictionaries. A caller
+        # editing one result must not change later parsing decisions.
+        return deepcopy(self._cache.get(key))
 
     def put(
         self,
@@ -132,12 +132,11 @@ class StructureCache:
     ) -> None:
         """Cache structure info for a sheet."""
         try:
-            mtime = file_path.stat().st_mtime
+            key = self._make_key(file_path, sheet, variant)
         except OSError:
             return
 
-        key = self._make_key(file_path, sheet, mtime, variant)
-        self._cache.put(key, info)
+        self._cache.put(key, deepcopy(info))
 
     def invalidate(self, file_path: Path) -> int:
         """Invalidate all cached entries for a file."""

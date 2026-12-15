@@ -2,7 +2,10 @@
 Pytest configuration and fixtures for messy-xlsx tests.
 """
 
+import io
 import tempfile
+import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 
 import openpyxl
@@ -145,3 +148,104 @@ def merged_cells_xlsx(temp_dir):
     wb.close()
 
     return file_path
+
+
+def _workbooks(directory):
+    """Collect every workbook in a corpus in stable order, including new fixtures."""
+    root = Path(__file__).parent / directory
+    return sorted(p for p in root.glob("*.xlsx") if not p.name.startswith("~$"))
+
+
+@pytest.fixture(
+    scope="module",
+    params=[
+        *_workbooks("samples"),
+        *_workbooks("samples_messy"),
+        *(
+            pytest.param(path, marks=pytest.mark.generated)
+            for group in ("parseable", "borderline")
+            for path in _workbooks(f"generated_messy/{group}")
+        ),
+    ],
+    ids=lambda path: f"{path.parent.name}/{path.stem}",
+)
+def sample_file(request):
+    """Valid inputs, including the deliberately messy and borderline workbooks."""
+    return request.param
+
+
+@pytest.fixture(
+    scope="module", params=_workbooks("generated_messy/malformed"), ids=lambda p: p.stem
+)
+def malformed_file(request):
+    return request.param
+
+
+def _set_formula_cache(path, cell_ref, formula, value):
+    """Inject an Excel-style cached value into an openpyxl-created workbook."""
+    replacement_path = path.with_name(f"{path.stem}-cached{path.suffix}")
+    spreadsheet_namespace = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    qualified = f"{{{spreadsheet_namespace}}}"
+    ET.register_namespace("", spreadsheet_namespace)
+    replacement_made = False
+
+    with (
+        zipfile.ZipFile(path, "r") as source,
+        zipfile.ZipFile(replacement_path, "w") as target,
+    ):
+        for entry in source.infolist():
+            content = source.read(entry.filename)
+            if entry.filename == "xl/worksheets/sheet1.xml":
+                root = ET.fromstring(content)
+                cell = root.find(f".//{qualified}c[@r='{cell_ref}']")
+                formula_node = None if cell is None else cell.find(f"{qualified}f")
+                if formula_node is not None and formula_node.text == formula:
+                    value_node = cell.find(f"{qualified}v")
+                    if value_node is None:
+                        value_node = ET.SubElement(cell, f"{qualified}v")
+                    value_node.text = str(value)
+                    content = ET.tostring(root, encoding="utf-8", xml_declaration=False)
+                    replacement_made = True
+            target.writestr(entry, content)
+
+    assert replacement_made, "formula cache placeholder was not found"
+    replacement_path.replace(path)
+
+
+@pytest.fixture
+def set_formula_cache():
+    """Write a saved value independently of any optional calculation engine."""
+    return _set_formula_cache
+
+
+def _literal_workbook(rows, *, position=1):
+    output = io.BytesIO()
+    book = openpyxl.Workbook()
+    sheet = book.active
+    for row_number, values in enumerate(rows, 1):
+        for column, value in enumerate(values, 1):
+            cell = sheet.cell(row_number, column, value)
+            if isinstance(value, str):
+                # This generator supplies literal text, including leading '='.
+                cell.data_type = "s"
+    book.save(output)
+    book.close()
+    # Excel writers vary in how they encode bare CR and whitespace-only
+    # strings. Make whitespace significant in the actual OOXML so there is
+    # one expected value on systems with and without lxml.
+    result = io.BytesIO()
+    with zipfile.ZipFile(output) as original, zipfile.ZipFile(result, "w") as target:
+        for entry in original.infolist():
+            content = original.read(entry)
+            if entry.filename.startswith("xl/worksheets/"):
+                content = content.replace(b"<t>", b'<t xml:space="preserve">')
+                content = content.replace(b"\r", b"&#13;")
+            target.writestr(entry, content)
+    result.seek(position)
+    return result
+
+
+@pytest.fixture(scope="session")
+def literal_workbook():
+    """Build a fresh in-memory workbook whose strings are explicitly literal."""
+    return _literal_workbook

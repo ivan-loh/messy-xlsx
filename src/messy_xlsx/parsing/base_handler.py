@@ -18,6 +18,7 @@ from messy_xlsx.enums import MergeStrategy
 # ============================================================================
 
 FileSource = Path | BinaryIO
+HiddenDimensions = tuple[tuple[int, ...], tuple[int, ...]]
 
 
 # ============================================================================
@@ -81,6 +82,12 @@ class ParseOptions:
     cell_range: str | None = None
 
     auto_detect_header: bool = False
+    infer_csv_numbers: bool = True
+    csv_text_columns: tuple[str, ...] = ()
+
+    # Internal one-based rows and columns from a completed structure scan.
+    # None means the reader must discover visibility itself when requested.
+    _hidden_dimensions: HiddenDimensions | None = field(default=None, repr=False, kw_only=True)
 
 
 # ============================================================================

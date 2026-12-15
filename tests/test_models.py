@@ -2,6 +2,10 @@
 
 from pathlib import Path
 
+import pytest
+
+pytestmark = pytest.mark.contract
+
 
 def test_version_matches_pyproject():
     """Ensure __version__ in __init__.py matches pyproject.toml."""

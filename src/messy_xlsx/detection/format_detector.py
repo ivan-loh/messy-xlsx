@@ -4,7 +4,12 @@
 # Imports
 # ============================================================================
 
+import codecs
+import csv
+import io
+import re
 import zipfile
+from itertools import islice
 from pathlib import Path
 
 from messy_xlsx._source import SourceHandle, SourceInput
@@ -30,6 +35,41 @@ HEADER_SIZE = 8192
 # ============================================================================
 # Format Detector
 # ============================================================================
+
+
+def mask_quoted_fields(sample: str) -> str:
+    """Ignore delimiters, doubled quotes and line breaks inside quoted CSV fields."""
+    # The bounded sample can end before the closing quote of a valid field.
+    return re.sub(r'(^|[,;|\t\r\n])"(?:[^"]|"")*(?:"|\Z)', r'\1""', sample.lstrip("\ufeff"))
+
+
+def is_delimited_table(path: Path) -> bool:
+    """Require multiple complete records before overriding an Excel extension."""
+    with path.open("rb") as stream:
+        sample = stream.read(HEADER_SIZE + 1)
+    if sample.startswith(tuple(SIGNATURES)):
+        return False
+    encoding = FormatDetector()._detect_encoding(sample)
+    try:
+        text = codecs.getincrementaldecoder(encoding)().decode(
+            sample[:HEADER_SIZE], final=len(sample) <= HEADER_SIZE
+        )
+    except UnicodeError:
+        return False
+    if "\x00" in text or text.lstrip().startswith(("<", "{", "[", "%PDF")):
+        return False
+    # A bounded read can cut a quoted field or a record in half.
+    if len(sample) > HEADER_SIZE:
+        text = text[: max(text.rfind("\r"), text.rfind("\n")) + 1]
+    for delimiter in (",", "\t", ";", "|"):
+        try:
+            rows = csv.reader(io.StringIO(text), delimiter=delimiter, strict=True)
+            widths = [len(row) for row in islice(rows, 10) if row]
+        except csv.Error:
+            continue
+        if len(widths) >= 2 and widths[0] > 1 and len(set(widths)) == 1:
+            return True
+    return False
 
 
 class FormatDetector:
@@ -187,32 +227,34 @@ class FormatDetector:
 
     def _analyze_text_format_from_bytes(self, header: bytes, filename: str | None) -> FormatInfo:
         """Analyze text-based format from bytes."""
-        try:
-            text_sample = header.decode("utf-8", errors="ignore")
-        except Exception:
-            text_sample = header.decode("latin-1", errors="ignore")
+        encoding = self._detect_encoding(header)
+        text_sample = header.decode(encoding, errors="ignore")
 
+        text_sample = mask_quoted_fields(text_sample)
         lines = [line for line in text_sample.split("\n")[:10] if line.strip()]
 
         if len(lines) < 2:
-            return FormatInfo(format_type="csv", confidence=0.5, encoding="utf-8")
+            return FormatInfo(format_type="csv", confidence=0.5, encoding=encoding)
 
         delimiter, confidence = self._detect_delimiter(lines)
         format_type = "tsv" if delimiter == "\t" else "csv"
-        encoding = self._detect_encoding(header)
-
         return FormatInfo(format_type=format_type, confidence=confidence, encoding=encoding)
 
     def _is_text_based(self, header: bytes) -> bool:
         """Check if file appears to be text-based."""
-        text_chars = bytes(range(32, 127)) + b"\n\r\t"
+        if header.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE, codecs.BOM_UTF8)):
+            return True
         sample = header[:1000]
 
         if not sample:
             return False
 
-        text_ratio = sum(1 for byte in sample if byte in text_chars) / len(sample)
-        return text_ratio > 0.8
+        try:
+            text = codecs.getincrementaldecoder("utf-8")().decode(sample, final=False)
+        except UnicodeDecodeError:
+            text = sample.decode("ascii", errors="replace")
+        printable = sum((c.isprintable() and c != "\ufffd") or c in "\n\r\t" for c in text)
+        return printable > 0.8 * len(text)
 
     def _detect_delimiter(self, lines: list[str]) -> tuple[str, float]:
         """Detect CSV delimiter from sample lines."""
@@ -252,7 +294,7 @@ class FormatDetector:
             return "utf-16-be"
 
         try:
-            header[:1000].decode("utf-8")
+            codecs.getincrementaldecoder("utf-8")().decode(header, final=False)
             return "utf-8"
         except UnicodeDecodeError:
             pass

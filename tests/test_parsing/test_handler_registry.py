@@ -7,6 +7,8 @@ from messy_xlsx.exceptions import FormatError
 from messy_xlsx.parsing import CSVHandler, HandlerRegistry, XLSXHandler
 from messy_xlsx.parsing.base_handler import FormatHandler, ParseOptions
 
+pytestmark = pytest.mark.contract
+
 
 class TestHandlerRegistry:
     """Test handler registry functionality."""
@@ -46,17 +48,25 @@ class TestHandlerRegistry:
         assert handler is None
 
     def test_parse_with_fallback(self, sample_xlsx):
-        """Test parsing with fallback chain."""
-        from messy_xlsx.parsing import ParseOptions
+        """A real fallback must honor the requested sheet and row limit."""
+        calls = []
+
+        class FailingPrimary(XLSXHandler):
+            def parse(self, file_source, sheet, options):
+                calls.append(sheet)
+                raise ValueError("primary failed")
 
         registry = HandlerRegistry()
-
-        # parse() method already implements fallback logic
-        df = registry.parse(
-            file_source=sample_xlsx, sheet="Data", options=ParseOptions(), format_type="xlsx"
+        registry.register_handler(FailingPrimary(), priority=0)
+        result = registry.parse(
+            file_source=sample_xlsx, sheet="Data", options=ParseOptions(max_rows=2)
         )
-
-        assert df is not None
+        assert calls == ["Data"]
+        assert result.to_dict("list") == {
+            "Name": ["Alice", "Bob"],
+            "Age": [30, 25],
+            "City": ["New York", "Los Angeles"],
+        }
 
     def test_fallback_only_uses_handlers_for_detected_format(self, sample_xlsx):
         """An incompatible handler must never be used as a recovery path."""

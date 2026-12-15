@@ -1,8 +1,11 @@
 """Header detection for already-parsed tabular data."""
 
 import re
+from collections.abc import Iterable
 
 import pandas as pd
+
+_PIVOT_AGGREGATES = ("count of ", "sum of ", "average of ")
 
 METADATA_PATTERNS = [
     re.compile(r"printed\s*(date|on|by)", re.I),
@@ -29,3 +32,20 @@ def detect_header_row(df: pd.DataFrame, max_scan_rows: int = 10) -> int:
             continue
         return row_idx
     return 0
+
+
+def looks_like_pivot(values: Iterable[object]) -> bool:
+    """Check a sample of cell values for Excel pivot table labels."""
+    has_total = False
+    has_aggregate = False
+    for value in values:
+        if isinstance(value, str):
+            text = value.strip().lower()
+            if text in ("row labels", "column labels"):
+                return True
+            # Ordinary detail reports often end with a Grand Total row too.
+            has_total |= text == "grand total"
+            has_aggregate |= text.startswith(_PIVOT_AGGREGATES)
+            if has_total and has_aggregate:
+                return True
+    return False

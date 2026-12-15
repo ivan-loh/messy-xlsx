@@ -35,13 +35,10 @@ class TestDateParsingFix:
         with MessyWorkbook(file_path) as mwb:
             df = mwb.to_dataframe()
 
-            # Total_Transactions should be integer, not datetime (column names are lowercase)
-            assert df["total_transactions"].dtype in (int, "int64", "Int64", float, "float64")
-            assert df["total_transactions"].iloc[0] == 211
-
-            # Unique_Customers should be integer, not datetime
-            assert df["unique_customers"].dtype in (int, "int64", "Int64", float, "float64")
-            assert df["unique_customers"].iloc[0] == 142
+            assert df["date"].tolist() == [pd.Timestamp(2024, 1, day) for day in (1, 2, 3)]
+            assert df["total_transactions"].tolist() == [211, 198, 256]
+            assert df["unique_customers"].tolist() == [142, 128, 175]
+            assert df["revenue"].tolist() == [15000.50, 14200.75, 18500.25]
 
     def test_count_column_not_converted_to_date(self, temp_dir):
         """Columns with 'count' in the name should not be converted."""
@@ -58,9 +55,10 @@ class TestDateParsingFix:
         with MessyWorkbook(file_path) as mwb:
             df = mwb.to_dataframe()
 
-            for col in ["item_count", "order_count", "user_count"]:
-                assert df[col].dtype in (int, "int64", "Int64", float, "float64")
-                assert not pd.api.types.is_datetime64_any_dtype(df[col])
+            expected = pd.DataFrame(
+                {"item_count": [100, 200], "order_count": [50, 75], "user_count": [25, 35]}
+            )
+            pd.testing.assert_frame_equal(df, expected)
 
     def test_actual_date_column_is_converted(self, temp_dir):
         """Columns with date-like names should still be converted."""
@@ -80,6 +78,11 @@ class TestDateParsingFix:
             # Text date columns should be converted to datetime
             assert pd.api.types.is_datetime64_any_dtype(df["order_date"])
             assert pd.api.types.is_datetime64_any_dtype(df["created_timestamp"])
+            assert df["order_date"].tolist() == [pd.Timestamp(2024, 1, 1), pd.Timestamp(2024, 1, 2)]
+            assert df["created_timestamp"].tolist() == [
+                pd.Timestamp(2024, 1, 1, 10),
+                pd.Timestamp(2024, 1, 2, 11),
+            ]
 
     def test_year_column_not_converted_to_date(self, temp_dir):
         """Regression: numeric 'year' column must stay numeric, not become serial dates."""
@@ -97,16 +100,12 @@ class TestDateParsingFix:
         with MessyWorkbook(file_path) as mwb:
             df = mwb.to_dataframe()
 
-            # year, month, day must remain numeric — never datetime
-            for col in ["year", "month", "day"]:
-                assert not pd.api.types.is_datetime64_any_dtype(df[col]), (
-                    f"Column '{col}' was incorrectly converted to datetime"
-                )
-
-            # Values must be preserved exactly
-            assert df["year"].iloc[0] == 2024
-            assert df["month"].iloc[0] == 1
-            assert df["day"].iloc[0] == 15
+            assert df.to_dict("list") == {
+                "year": [2024, 2025, 2022],
+                "month": [1, 2, 12],
+                "day": [15, 20, 25],
+                "value": [100, 200, 300],
+            }
 
     def test_explicit_timestamp_hint_converts_numeric(self, temp_dir):
         """Explicit TIMESTAMP hint should convert numeric values to dates."""
@@ -114,19 +113,24 @@ class TestDateParsingFix:
 
         wb = openpyxl.Workbook()
         ws = wb.active
-        ws.append(["serial_date", "value"])
+        ws.append(["serial", "value"])
         ws.append([45292, 100])  # Excel serial date for 2024-01-01
         ws.append([45293, 200])  # Excel serial date for 2024-01-02
         wb.save(file_path)
         wb.close()
 
-        config = SheetConfig(type_hints={"serial_date": "TIMESTAMP"})
+        # A date-like column name would mask a broken hint.
+        with MessyWorkbook(file_path) as mwb:
+            assert mwb.to_dataframe()["serial"].tolist() == [45292, 45293]
+
+        config = SheetConfig(type_hints={"serial": "TIMESTAMP"})
 
         with MessyWorkbook(file_path, sheet_config=config) as mwb:
             df = mwb.to_dataframe()
 
-            # With explicit TIMESTAMP hint, should convert
-            assert pd.api.types.is_datetime64_any_dtype(df["serial_date"])
+            assert pd.api.types.is_datetime64_any_dtype(df["serial"])
+            assert df["serial"].tolist() == [pd.Timestamp(2024, 1, 1), pd.Timestamp(2024, 1, 2)]
+            assert df["value"].tolist() == [100, 200]
 
 
 class TestBytesIOSupport:
@@ -154,10 +158,7 @@ class TestBytesIOSupport:
         # Should work with BytesIO
         with MessyWorkbook(buffer) as mwb:
             df = mwb.to_dataframe()
-            assert len(df) == 2
-            # Column names are sanitized by default (lowercased)
-            assert "name" in df.columns
-            assert "value" in df.columns
+            assert df.to_dict("list") == {"name": ["Alice", "Bob"], "value": [100, 200]}
 
     def test_read_from_bytesio_with_filename_hint(self, temp_dir):
         """Should accept filename hint for format detection."""
@@ -246,11 +247,9 @@ class TestBytesIOSupport:
             df1 = mwb.to_dataframe(sheet="Sheet1")
             df2 = mwb.to_dataframe(sheet="Sheet2")
 
-            assert len(df1) == 1
-            assert len(df2) == 1
-            # Column names are sanitized by default (lowercased)
-            assert "a" in df1.columns
-            assert "c" in df2.columns
+            assert df1.to_dict("list") == {"a": [1], "b": [2]}
+            assert df2.to_dict("list") == {"c": [3], "d": [4]}
+            pd.testing.assert_frame_equal(mwb.to_dataframe(sheet="Sheet1"), df1)
 
 
 class TestNormalizationToggle:
@@ -294,11 +293,7 @@ class TestNormalizationToggle:
         with MessyWorkbook(file_path, sheet_config=config) as mwb:
             df = mwb.to_dataframe()
 
-            # Date strings should remain as strings (object or StringDtype)
-            assert df["date_column"].dtype == object or isinstance(
-                df["date_column"].dtype, pd.StringDtype
-            )
-            assert df["date_column"].iloc[0] == "2024-01-01"
+            assert df["date_column"].tolist() == ["2024-01-01", "2024-01-02"]
 
     def test_normalize_numbers_disabled(self, temp_dir):
         """normalize_numbers=False should prevent number parsing."""
@@ -317,8 +312,7 @@ class TestNormalizationToggle:
         with MessyWorkbook(file_path, sheet_config=config) as mwb:
             df = mwb.to_dataframe()
 
-            # Number strings should remain as strings (object or StringDtype)
-            assert df["amount"].dtype == object or isinstance(df["amount"].dtype, pd.StringDtype)
+            assert df["amount"].tolist() == ["1,234.56", "$2,345.67"]
 
     def test_normalize_whitespace_disabled(self, temp_dir):
         """normalize_whitespace=False should preserve whitespace."""
@@ -326,19 +320,18 @@ class TestNormalizationToggle:
 
         wb = openpyxl.Workbook()
         ws = wb.active
-        ws.append(["text"])
-        ws.append(["  hello  world  "])
+        ws.append(["text", "amount"])
+        ws.append(["  hello  world  ", "1,234.56"])
+        ws.append(["a\t\tb\nc", "5.67"])
         wb.save(file_path)
         wb.close()
 
         config = SheetConfig(normalize_whitespace=False)
 
         with MessyWorkbook(file_path, sheet_config=config) as mwb:
-            mwb.to_dataframe()
-
-            # Whitespace should be preserved
-            # Note: Leading/trailing spaces may still be stripped by other processes
-            # This test ensures the whitespace normalizer is skipped
+            df = mwb.to_dataframe()
+            assert df["text"].tolist() == ["  hello  world  ", "a\t\tb\nc"]
+            assert df["amount"].tolist() == [1234.56, 5.67]
 
     def test_all_normalization_enabled_by_default(self, temp_dir):
         """Default config should enable all normalization."""
@@ -346,8 +339,8 @@ class TestNormalizationToggle:
 
         wb = openpyxl.Workbook()
         ws = wb.active
-        ws.append(["date", "amount"])
-        ws.append(["2024-01-01", "1,234.56"])
+        ws.append(["date", "amount", "note"])
+        ws.append(["2024-01-01", "1,234.56", "  hello  world  "])
         wb.save(file_path)
         wb.close()
 
@@ -357,6 +350,12 @@ class TestNormalizationToggle:
         assert config.normalize_dates is True
         assert config.normalize_numbers is True
         assert config.normalize_whitespace is True
+        with MessyWorkbook(file_path) as mwb:
+            assert mwb.to_dataframe().to_dict("list") == {
+                "date": [pd.Timestamp(2024, 1, 1)],
+                "amount": [1234.56],
+                "note": ["hello world"],
+            }
 
 
 class TestPandasDeprecationFixes:
@@ -381,7 +380,9 @@ class TestPandasDeprecationFixes:
             warnings.simplefilter("always")
 
             with MessyWorkbook(file_path) as mwb:
-                mwb.to_dataframe()
+                assert mwb.to_dataframe()["date"].tolist() == [
+                    pd.Timestamp(2024, 1, day) for day in (1, 2, 3)
+                ]
 
             # Filter for the specific deprecation
             datetime_warnings = [
@@ -439,17 +440,15 @@ class TestColumnNamePatternMatching:
         with MessyWorkbook(file_path) as mwb:
             df = mwb.to_dataframe()
 
-            is_datetime = pd.api.types.is_datetime64_any_dtype(df[column_name])
-
+            assert pd.api.types.is_datetime64_any_dtype(df[column_name]) == should_be_date
             if should_be_date:
-                # For date-like columns with numeric values in range, may or may not convert
-                # depending on other heuristics - just check it doesn't crash
-                pass
+                assert df[column_name].tolist() == [
+                    pd.Timestamp(1900, 4, 9),
+                    pd.Timestamp(1900, 7, 18),
+                    pd.Timestamp(1900, 10, 26),
+                ]
             else:
-                # For non-date columns, should NOT be datetime
-                assert not is_datetime, (
-                    f"Column '{column_name}' was incorrectly converted to datetime"
-                )
+                assert df[column_name].tolist() == [100, 200, 300]
 
 
 class TestIncludeHiddenRows:
@@ -474,10 +473,7 @@ class TestIncludeHiddenRows:
         with MessyWorkbook(file_path) as mwb:
             df = mwb.to_dataframe()
 
-        # Should only have 2 data rows (Alice and Charlie)
-        assert len(df) == 2
-        assert "alice" in df["name"].values or "Alice" in df["name"].values
-        assert "charlie" in df["name"].values or "Charlie" in df["name"].values
+        assert df.to_dict("list") == {"name": ["Alice", "Charlie"], "value": [100, 300]}
 
     def test_include_hidden_reads_all_rows(self, temp_dir):
         """include_hidden=True should read all rows including hidden ones."""
@@ -499,8 +495,10 @@ class TestIncludeHiddenRows:
         with MessyWorkbook(file_path, sheet_config=config) as mwb:
             df = mwb.to_dataframe()
 
-        # Should have all 3 data rows
-        assert len(df) == 3
+        assert df.to_dict("list") == {
+            "name": ["Alice", "Bob", "Charlie"],
+            "value": [100, 200, 300],
+        }
 
     def test_multiple_hidden_rows(self, temp_dir):
         """Multiple hidden rows should all be excluded by default."""
@@ -524,13 +522,14 @@ class TestIncludeHiddenRows:
         with MessyWorkbook(file_path) as mwb:
             df = mwb.to_dataframe()
 
-        # Should only have even IDs (5 rows)
-        assert len(df) == 5
+        assert df.to_dict("list") == {"id": [2, 4, 6, 8, 10], "status": ["active"] * 5}
 
         # With include_hidden=True
         config = SheetConfig(include_hidden=True)
         with MessyWorkbook(file_path, sheet_config=config) as mwb:
             df_all = mwb.to_dataframe()
 
-        # Should have all 10 rows
-        assert len(df_all) == 10
+        assert df_all.to_dict("list") == {
+            "id": list(range(1, 11)),
+            "status": ["inactive", "active"] * 5,
+        }

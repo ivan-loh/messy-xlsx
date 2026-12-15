@@ -70,8 +70,7 @@ class TestMissingValueHandler:
 
         result = handler.normalize(df, drop_empty_rows=True)
 
-        # Should keep only the row with actual values
-        assert len(result) == 1
+        pd.testing.assert_frame_equal(result, pd.DataFrame({"a": ["value"], "b": ["data"]}))
 
     def test_preserve_zero_values(self):
         """Test that zero values are not treated as missing."""
@@ -81,7 +80,7 @@ class TestMissingValueHandler:
 
         result = handler.normalize(df, drop_empty_rows=False)
 
-        assert result["number"].iloc[0] == 0
+        assert result["number"].tolist() == [0, 1, 2]
 
     def test_none_values(self):
         """Test handling None values."""
@@ -102,17 +101,8 @@ class TestMissingValueHandler:
 
         result = handler.normalize(df, drop_empty_rows=False)
 
-        # Check that non-null values are strings and null values are properly detected
-        # (Don't check type names directly due to pandas StringDtype/Arrow differences)
-        for i, v in enumerate(result["col"]):
-            if pd.isna(v):
-                continue  # NA values are acceptable (may be represented as nan in Arrow strings)
-            assert isinstance(v, str), (
-                f"Non-null value at index {i} should be string, got {type(v)}"
-            )
-
-        # The middle value (originally "NA") should be null
-        assert pd.isna(result["col"].iloc[1]), "NA value should be converted to null"
+        expected = pd.DataFrame({"col": ["value", None, "another"]})
+        pd.testing.assert_frame_equal(result, expected)
 
     def test_legacy_mode_uses_nan(self):
         """Test that preserve_types=False uses np.nan (legacy behavior)."""

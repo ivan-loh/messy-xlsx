@@ -18,7 +18,7 @@ class TestNumberNormalizer:
         result = normalizer.normalize(df)
 
         assert pd.api.types.is_numeric_dtype(result["amount"])
-        assert result["amount"].iloc[0] == pytest.approx(1234.56)
+        assert result["amount"].tolist() == pytest.approx([1234.56, 2345.67, 3456.78])
 
     def test_normalize_european_format(self):
         """Test normalizing European number format."""
@@ -29,7 +29,7 @@ class TestNumberNormalizer:
         result = normalizer.normalize(df)
 
         assert pd.api.types.is_numeric_dtype(result["amount"])
-        assert result["amount"].iloc[0] == pytest.approx(1234.56)
+        assert result["amount"].tolist() == pytest.approx([1234.56, 2345.67, 3456.78])
 
     def test_remove_currency_symbols(self):
         """Test removing currency symbols."""
@@ -40,7 +40,7 @@ class TestNumberNormalizer:
         result = normalizer.normalize(df)
 
         assert pd.api.types.is_numeric_dtype(result["amount"])
-        assert result["amount"].iloc[0] == pytest.approx(1234.56)
+        assert result["amount"].tolist() == pytest.approx([1234.56, 2345.67, 3456.78])
 
     def test_accounting_format(self):
         """Test handling accounting format (negative in parentheses)."""
@@ -50,7 +50,7 @@ class TestNumberNormalizer:
 
         result = normalizer.normalize(df)
 
-        assert result["amount"].iloc[1] == pytest.approx(-234.56)
+        assert result["amount"].tolist() == pytest.approx([1234.56, -234.56, 567.89])
 
     def test_auto_locale_detection(self):
         """Test automatic locale detection."""
@@ -62,8 +62,9 @@ class TestNumberNormalizer:
 
         result = normalizer.normalize(df)
 
-        # Should detect and normalize correctly
-        assert pd.api.types.is_numeric_dtype(result["us_format"])
+        for column in df.columns:
+            assert pd.api.types.is_numeric_dtype(result[column])
+            assert result[column].tolist() == pytest.approx([1234.56, 2345.67])
 
     def test_preserve_integers(self):
         """Test that integer values are preserved."""
@@ -73,5 +74,11 @@ class TestNumberNormalizer:
 
         result = normalizer.normalize(df)
 
-        assert pd.api.types.is_numeric_dtype(result["count"])
-        assert result["count"].iloc[0] == 100
+        pd.testing.assert_frame_equal(result, pd.DataFrame({"count": [100, 200, 300]}))
+
+    @pytest.mark.parametrize("grouping", [".", ",", "'", "_", " "])
+    def test_explicit_grouping_takes_precedence_over_workbook_default(self, grouping):
+        normalizer = NumberNormalizer(thousands_separator=grouping)
+        df = pd.DataFrame({"balance": [f"1{grouping}234", f"12{grouping}345{grouping}678"]})
+        result = normalizer.normalize(df)
+        assert result["balance"].tolist() == [1234, 12345678]

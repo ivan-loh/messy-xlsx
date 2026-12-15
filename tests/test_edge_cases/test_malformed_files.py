@@ -4,7 +4,7 @@ import openpyxl
 import pytest
 
 from messy_xlsx import MessyWorkbook, SheetConfig
-from messy_xlsx.exceptions import MessyXlsxError
+from messy_xlsx.exceptions import FormatError
 
 
 class TestEmptyFiles:
@@ -15,8 +15,9 @@ class TestEmptyFiles:
         empty_file = temp_dir / "empty.xlsx"
         empty_file.write_bytes(b"")
 
-        with pytest.raises(MessyXlsxError):
+        with pytest.raises(FormatError) as caught:
             MessyWorkbook(empty_file)
+        assert caught.value.context["file_path"] == str(empty_file)
 
     def test_empty_sheet(self, temp_dir):
         """Test parsing XLSX with empty sheet."""
@@ -31,7 +32,7 @@ class TestEmptyFiles:
 
         with MessyWorkbook(file_path) as mwb:
             df = mwb.to_dataframe("Empty")
-            assert len(df) == 0 or df.empty
+            assert df.shape == (0, 0)
 
 
 class TestHeaderOnlyFiles:
@@ -46,8 +47,6 @@ class TestHeaderOnlyFiles:
         ws.append(["Name", "Age", "City"])
         wb.save(file_path)
         wb.close()
-
-        from messy_xlsx.models import SheetConfig
 
         with MessyWorkbook(file_path) as mwb:
             # Disable normalization and sanitization to preserve original column names
@@ -78,7 +77,8 @@ class TestDataOnlyFiles:
 
         with MessyWorkbook(file_path, sheet_config=config) as mwb:
             df = mwb.to_dataframe()
-            assert len(df) == 3
+            assert list(df.columns) == ["col_0", "col_1", "col_2"]
+            assert df.values.tolist() == [[1, 2, 3], [4, 5, 6], [7, 8, 9]]
 
 
 class TestAllBlankRows:
@@ -97,7 +97,7 @@ class TestAllBlankRows:
 
         with MessyWorkbook(file_path) as mwb:
             df = mwb.to_dataframe()
-            assert len(df) == 0 or df.empty
+            assert df.shape == (0, 0)
 
 
 class TestExtremelyWideFiles:
@@ -123,8 +123,8 @@ class TestExtremelyWideFiles:
 
         with MessyWorkbook(file_path) as mwb:
             df = mwb.to_dataframe()
-            assert len(df.columns) == 1000
-            assert len(df) == 1
+            assert list(df.columns) == [name.lower() for name in headers]
+            assert df.values.tolist() == [data]
 
 
 class TestSingleCellFile:
@@ -144,6 +144,8 @@ class TestSingleCellFile:
             structure = mwb.get_structure()
             assert structure.data_start_row == 1
             assert structure.data_end_row == 1
+            config = SheetConfig(auto_detect=False, header_rows=0)
+            assert mwb.to_dataframe(config=config).to_dict("list") == {"col_0": ["OnlyCell"]}
 
 
 class TestCorruptedFiles:
@@ -154,16 +156,18 @@ class TestCorruptedFiles:
         file_path = temp_dir / "corrupted.xlsx"
         file_path.write_bytes(b"PK\x03\x04" + b"corrupted data" * 100)
 
-        with pytest.raises(MessyXlsxError):
+        with pytest.raises(FormatError) as caught:
             MessyWorkbook(file_path)
+        assert caught.value.context["file_path"] == str(file_path)
 
     def test_not_a_zip(self, temp_dir):
         """Test file that claims to be XLSX but isn't."""
         file_path = temp_dir / "fake.xlsx"
         file_path.write_text("This is not an Excel file")
 
-        with pytest.raises(MessyXlsxError):
+        with pytest.raises(FormatError) as caught:
             MessyWorkbook(file_path)
+        assert caught.value.context["file_path"] == str(file_path)
 
 
 class TestSpecialCharacters:
@@ -184,10 +188,11 @@ class TestSpecialCharacters:
         config = SheetConfig(sanitize_column_names=False)
         with MessyWorkbook(file_path, sheet_config=config) as mwb:
             df = mwb.to_dataframe()
-            assert len(df) == 1
-            assert "名前" in df.columns
+            assert list(df.columns) == ["名前", "年齢", "都市", "Straße", "café"]
+            assert df.values.tolist() == [["太郎", 30, "東京", "Berlin", "Paris"]]
 
-    def test_special_char_data(self, temp_dir):
+    @pytest.mark.parametrize("normalize_whitespace", [True, False])
+    def test_special_char_data(self, temp_dir, normalize_whitespace):
         """Test data with newlines and special characters."""
         file_path = temp_dir / "special.xlsx"
 
@@ -201,5 +206,10 @@ class TestSpecialCharacters:
         wb.close()
 
         with MessyWorkbook(file_path) as mwb:
-            df = mwb.to_dataframe()
-            assert len(df) == 3
+            df = mwb.to_dataframe(config=SheetConfig(normalize_whitespace=normalize_whitespace))
+            expected = (
+                ["Line1 Line2 Line3", "Tab Separated"]
+                if normalize_whitespace
+                else ["Line1\nLine2\nLine3", "Tab\tSeparated"]
+            )
+            assert df.to_dict("list") == {"text": [*expected, 'Quote"Inside']}
