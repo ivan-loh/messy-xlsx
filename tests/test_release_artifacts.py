@@ -28,7 +28,7 @@ def _expected_files(wheel):
         return files
 
     files = {f"{release}/src/{name}": data for name, data in files.items()}
-    for name in ("LICENSE", "README.md", "CHANGELOG.md", "pyproject.toml", ".gitignore"):
+    for name in ("LICENSE", "README.md", "CHANGELOG.md", "pyproject.toml", "hatch_build.py"):
         files[f"{release}/{name}"] = (ROOT / name).read_bytes()
     files[f"{release}/PKG-INFO"] = None
     return files
@@ -75,6 +75,16 @@ def main(directory):
         verify_artifact(artifact)
 
 
+def test_ignore_rules_do_not_name_individual_spreadsheets():
+    import pytest
+
+    extensions = (".xls", ".xlsx", ".xlsb", ".xlsm", ".ods", ".csv", ".tsv")
+    for line in (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines():
+        name = Path(line.strip()).name.lower()
+        if name.endswith(extensions) and "*" not in name:
+            pytest.fail("Use a generic ignore pattern instead of a spreadsheet filename")
+
+
 def test_unexpected_workbook_is_rejected_without_printing_its_name(tmp_path):
     import pytest
 
@@ -84,6 +94,22 @@ def test_unexpected_workbook_is_rejected_without_printing_its_name(tmp_path):
     with pytest.raises(ValueError, match="Unexpected") as error:
         verify_artifact(wheel)
     assert "unexpected.xlsx" not in str(error.value)
+
+
+def test_source_archive_rejects_ignore_files_without_echoing_their_content(tmp_path):
+    import pytest
+
+    root = next(iter(_expected_files(False))).split("/")[0]
+    for name in (".gitignore", ".hgignore"):
+        data = b"private-example.xlsx"
+        path = tmp_path / "source.tar.gz"
+        with tarfile.open(path, "w:gz") as archive:
+            entry = tarfile.TarInfo(f"{root}/{name}")
+            entry.size = len(data)
+            archive.addfile(entry, BytesIO(data))
+        with pytest.raises(ValueError, match="Unexpected") as error:
+            verify_artifact(path)
+        assert data.decode() not in str(error.value)
 
 
 def test_disguised_payload_and_missing_files_are_rejected(tmp_path):
