@@ -28,6 +28,18 @@ separately.
 - [Recovery checks](test_parsing/test_workbook_recovery.py) vary XML attributes,
   formula caches, list offsets and text delimiters. [Table selection checks](test_configurations/test_empty_recovery.py)
   verify record values, visibility and section boundaries even after padding.
+- [Bulk fidelity](test_parsing/test_bulk_fidelity.py) checks actual ordered
+  records, types and labels against generated inputs. It covers headerless
+  lists, pivots, quoted text exports, raw previews and per-sheet errors.
+  [Header selection](test_configurations/test_header_visibility.py) varies
+  offsets, visibility and record order across direct and table reads.
+- [Worksheet validation](test_parsing/test_ooxml_validation.py) moves the same
+  malformed cell inside and beyond the sample. Recovery must keep all values
+  in order. Conflicting data attributes must raise a typed error.
+- [Batched reads](test_parsing/test_xlsx_batches.py) count live Python rows
+  while parsing and compare late type changes with whole-column inference.
+  For a separate process RSS check, use the benchmark's optional
+  [memory budget](../benchmarks/README.md#check-a-memory-budget).
 - [Release checks](test_release_artifacts.py) compare package files with their
   source bytes and reject extra entries. After `python -m build`, run
   `make test-artifacts` against a clean `dist/`. The build workflow performs

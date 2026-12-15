@@ -7,6 +7,7 @@ Example (Linux or macOS):
 import argparse
 import hashlib
 import json
+import math
 import statistics
 import subprocess
 import sys
@@ -24,7 +25,7 @@ def measure(path: Path, mode: str) -> dict:
 
     start = perf_counter()
     if mode == "single":
-        frames = {"first": messy_xlsx.read_excel(path)}
+        frames = {"first": messy_xlsx.read_excel(str(path))}
     elif mode == "upload":
         # A preview first analyzes all sheets, then reads each selected sheet again
         # with number parsing off and with all normalization off for its preview.
@@ -35,7 +36,11 @@ def measure(path: Path, mode: str) -> dict:
                 numbers_off = messy_xlsx.read_all_sheets(
                     path, sheets=[info.name], normalize_numbers=False
                 )
-                raw = XLSXHandler().parse(path, info.name, ParseOptions(skip_rows=info.header_row))
+                # Older releases only expose the offset and always use one label row.
+                options = ParseOptions(
+                    skip_rows=info.header_row, header_rows=getattr(info, "header_rows", 1)
+                )
+                raw = XLSXHandler().parse(path, info.name, options)
                 if info.name not in numbers_off or raw.empty:
                     raise ValueError(f"Missing preview data for {info.name}")
                 del numbers_off, raw
@@ -63,6 +68,11 @@ def main() -> None:
     parser.add_argument("file", type=Path)
     parser.add_argument("--mode", choices=("all", "single", "upload"), default="all")
     parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument(
+        "--max-peak-mib",
+        type=float,
+        help="Fail if any worker's peak RSS exceeds this many MiB",
+    )
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.worker:
@@ -70,10 +80,14 @@ def main() -> None:
         return
     if args.runs < 1:
         parser.error("--runs must be positive")
+    limit = args.max_peak_mib
+    if limit is not None and (not math.isfinite(limit) or limit <= 0):
+        parser.error("--max-peak-mib must be a positive finite number")
     cmd = [sys.executable, __file__, str(args.file), "--mode", args.mode, "--worker"]
     samples = [json.loads(subprocess.check_output(cmd)) for _ in range(args.runs)]
     if len({s["digest"] for s in samples}) != 1:
         raise ValueError("Parsed values changed between runs")
+    peaks = [s["peak_mib"] for s in samples]
     print(
         json.dumps(
             {
@@ -82,10 +96,13 @@ def main() -> None:
                 "file": str(args.file),
                 "runs": args.runs,
                 "seconds": round(statistics.median(s["seconds"] for s in samples), 4),
-                "peak_mib": round(statistics.median(s["peak_mib"] for s in samples), 1),
+                "peak_mib": round(statistics.median(peaks), 1),
             }
         )
     )
+    if limit is not None and (peak := max(peaks)) > limit:
+        print(f"Worker peak RSS {peak} MiB exceeds --max-peak-mib {limit} MiB", file=sys.stderr)
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

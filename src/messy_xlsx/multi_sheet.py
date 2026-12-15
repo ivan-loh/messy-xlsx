@@ -5,13 +5,13 @@
 # ============================================================================
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 
-from messy_xlsx.detection.format_detector import is_delimited_table
+from messy_xlsx.detection.format_detector import excel_content_type
 from messy_xlsx.detection.header_detector import detect_header_row, looks_like_pivot
 from messy_xlsx.exceptions import FormatError, StructureError
 from messy_xlsx.models import SheetConfig
@@ -29,10 +29,11 @@ class SheetInfo:
     name: str
     row_count: int
     col_count: int
-    header_row: int  # 0-indexed row where headers are
+    header_row: int  # Zero-based offset to the labels or the start of a headerless list.
     is_empty: bool = False
     is_pivot: bool = False
     skip_reason: str | None = None
+    header_rows: int = field(default=1, kw_only=True)
 
     @property
     def column_count(self) -> int:
@@ -97,6 +98,8 @@ class _LegacyRawHandler:
         self.reader = reader
 
     def parse(self, file_source: str | Path, sheet: str, options: ParseOptions) -> pd.DataFrame:
+        if isinstance(self.reader, CSVHandler):
+            options = replace(options, _raw_csv=True)
         frame = self.reader.parse(Path(file_source), sheet, options)
         # A simple per-name counter creates duplicate keys for A, A_1, A.
         # Resolve collisions before downstream code matches raw and clean columns.
@@ -134,22 +137,35 @@ class MultiSheetParser:
 
         # Older callers read the raw frame via parser._handler.parse(...).
         # Keep that access available alongside the public read_raw_sheet API.
-        self._reader: FormatHandler = XLSHandler() if ext == ".xls" else XLSXHandler()
-        if self.file_path.is_file() and is_delimited_table(self.file_path):
+        family = excel_content_type(self.file_path) if self.file_path.is_file() else None
+        self._reader: FormatHandler
+        if family == "csv":
             self._reader = CSVHandler()
+        elif family == "xls" or (family is None and ext == ".xls"):
+            self._reader = XLSHandler()
+        else:
+            self._reader = XLSXHandler()
         self._handler = _LegacyRawHandler(self._reader)
 
-    def read_raw_sheet(self, sheet_name: str, *, header_row: int = 0) -> pd.DataFrame:
+    def read_raw_sheet(
+        self, sheet_name: str, *, header_row: int = 0, header_rows: int = 1
+    ) -> pd.DataFrame:
         """Read one sheet without normalization or column name sanitization.
 
-        Pass the zero-based header_row from analyze_sheets() to skip report
-        banners. Empty rows and columns inside the data are retained.
+        Pass header_row and header_rows from analyze_sheets() to skip report
+        banners and retain the first record of a headerless list. Empty rows
+        and columns inside the data are retained.
         """
         if header_row < 0:
             raise ValueError("header_row must be nonnegative")
-        return self._reader.parse(
-            self.file_path, sheet_name, ParseOptions(skip_rows=header_row, header_rows=1)
+        if header_rows < 0:
+            raise ValueError("header_rows must be nonnegative")
+        options = ParseOptions(
+            skip_rows=header_row,
+            header_rows=header_rows,
+            _raw_csv=isinstance(self._reader, CSVHandler),
         )
+        return self._reader.parse(self.file_path, sheet_name, options)
 
     def analyze_sheets(self) -> list[SheetInfo]:
         """
@@ -160,8 +176,18 @@ class MultiSheetParser:
         """
         from messy_xlsx.workbook import MessyWorkbook
 
+        infos = []
         with MessyWorkbook(self.file_path) as workbook:
-            return [self._analyze_sheet(workbook, name) for name in workbook.sheet_names]
+            for name in workbook.sheet_names:
+                # Listing metadata is best-effort. A data read must propagate
+                # the original error instead of returning a partial workbook.
+                try:
+                    infos.append(self._analyze_sheet(workbook, name))
+                except (FormatError, StructureError) as exc:
+                    infos.append(
+                        SheetInfo(name, 0, 0, 0, is_empty=True, skip_reason=f"Parse error: {exc}")
+                    )
+        return infos
 
     def parse_all(self) -> dict[str, pd.DataFrame]:
         """
@@ -210,33 +236,21 @@ class MultiSheetParser:
     def _analyze_sheet(self, workbook: "MessyWorkbook", sheet_name: str) -> SheetInfo:
         """Compute filter metadata without materializing a second XLSX DataFrame."""
         first_row = 0
+        header_rows = 1
         if workbook.format_type in ("xls", "csv", "tsv"):
-            try:
-                raw = workbook.to_dataframe(
-                    sheet_name,
-                    config=SheetConfig(
-                        auto_detect=False,
-                        header_rows=0,
-                        normalize=False,
-                        sanitize_column_names=False,
-                    ),
-                )
-            except FormatError as exc:
-                return SheetInfo(
-                    sheet_name, 0, 0, 0, is_empty=True, skip_reason=f"Parse error: {exc}"
-                )
+            raw = self.read_raw_sheet(sheet_name, header_rows=0)
             rows, cols = raw.shape
-            is_pivot = looks_like_pivot(raw.head(20).to_numpy().flat)
             header_row = detect_header_row(raw, self.options.header_scan_rows)
             if header_row and header_row == rows - 1:
                 header_row = 0
+            if cols == 1 and (first := raw.iloc[:, 0].first_valid_index()) is not None:
+                first_row = header_row = int(first)
+                header_rows = int(isinstance(raw.iat[first_row, 0], str))
+            is_pivot = bool(rows and header_rows) and looks_like_pivot(
+                raw.head(20).itertuples(index=False, name=None), header_row
+            )
         else:
-            try:
-                structure = workbook.get_structure(sheet_name)
-            except StructureError as exc:
-                return SheetInfo(
-                    sheet_name, 0, 0, 0, is_empty=True, skip_reason=f"Parse error: {exc}"
-                )
+            structure = workbook.get_structure(sheet_name)
             # Rows include preamble/offset rows so the header remains an
             # absolute worksheet offset. Columns span the used range.
             rows = 0 if structure.is_empty else structure.data_end_row
@@ -251,9 +265,9 @@ class MultiSheetParser:
             first_row = max(0, structure.data_start_row - 1)
             header_row = max(0, (structure.header_row or 1) - 1)
             if cols == 1:
-                # With no neighbouring labels a later text value is weak
-                # evidence for discarding the start of a one-column list.
+                # In a numeric list the first occupied row is a record.
                 header_row = first_row
+                header_rows = int(structure.header_row is not None)
 
         # Excluding a tab from bulk results must not erase its coordinates.
         # Explicit reads and preview clients still consume this information.
@@ -263,7 +277,7 @@ class MultiSheetParser:
             header_row = 0
         if (
             not cols
-            or rows <= header_row + 1
+            or rows <= header_row + header_rows
             or rows < self.options.min_rows
             or cols < self.options.min_cols
         ):
@@ -276,21 +290,30 @@ class MultiSheetParser:
                 is_empty=True,
                 is_pivot=is_pivot,
                 skip_reason=reason if self.options.skip_empty else None,
+                header_rows=header_rows,
             )
 
         if is_pivot and self.options.skip_pivots:
             return SheetInfo(
-                sheet_name, rows, cols, header_row, is_pivot=True, skip_reason="Pivot table"
+                sheet_name,
+                rows,
+                cols,
+                header_row,
+                is_pivot=True,
+                skip_reason="Pivot table",
+                header_rows=header_rows,
             )
 
-        return SheetInfo(sheet_name, rows, cols, header_row, is_pivot=is_pivot)
+        return SheetInfo(
+            sheet_name, rows, cols, header_row, is_pivot=is_pivot, header_rows=header_rows
+        )
 
     def _parse_sheet(self, workbook: "MessyWorkbook", info: SheetInfo) -> pd.DataFrame:
         """Parse and clean a single sheet."""
         config = SheetConfig(
             auto_detect=False,
             skip_rows=info.header_row,
-            header_rows=1,
+            header_rows=info.header_rows,
             include_hidden=True,
             sanitize_column_names=self.options.clean_column_names,
             normalize_numbers=self.options.normalize_numbers,

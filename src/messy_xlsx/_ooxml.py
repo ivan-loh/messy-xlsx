@@ -8,18 +8,30 @@ from io import BytesIO
 from typing import IO, TypeVar
 from xml.etree import ElementTree
 from xml.parsers import expat
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
+from zlib import error as ZlibError
 
-from openpyxl.packaging.relationship import get_dependents
+from openpyxl.packaging.relationship import get_dependents, get_rels_path
 from openpyxl.xml.constants import REL_NS, SHEET_MAIN_NS
 
-from messy_xlsx._source import SourceHandle, SourceInput
+from messy_xlsx._source import SourceHandle, SourceInput, describe_source
+from messy_xlsx.exceptions import FileError, FormatError
 
 _T = TypeVar("_T")
 _ATTRIBUTE = re.compile(rb"""\s+([\w:.-]+)\s*=\s*(["'])(.*?)\2""", re.DOTALL)
 _TAG = re.compile(rb"<(?:[\w.-]+:)?(sheetView|pageSetup|sheet|c)(?=[\s/>])")
 # Only retry malformed, bounded XML parts. Normal reads are always streamed.
 _MAX_REPAIR_BYTES = 8 * 1024 * 1024
+_INVALID_PART = (
+    BadZipFile,
+    EOFError,
+    ZlibError,
+    KeyError,
+    TypeError,
+    ValueError,
+    SyntaxError,
+    expat.ExpatError,
+)
 
 
 def _repair_tag(data: bytes, offset: int) -> bytes | None:
@@ -74,16 +86,42 @@ def _repaired_xml(data: bytes) -> bytes:
     raise ValueError("Too many malformed XML attributes")
 
 
+def repaired_xml_stream(stream: IO[bytes]) -> BytesIO:
+    """Retry only a rejected, bounded part, leaving the original archive intact."""
+    stream.seek(0)
+    data = stream.read(_MAX_REPAIR_BYTES + 1)
+    if len(data) > _MAX_REPAIR_BYTES:
+        raise ValueError("Malformed XML part exceeds the repair limit")
+    return BytesIO(_repaired_xml(data))
+
+
 def read_xml_part(archive: ZipFile, target: str, read: Callable[[IO[bytes]], _T]) -> _T:
     """Stream an XML part, retrying recoverable producer defects without editing the file."""
-    try:
-        with archive.open(target) as xml:
+    with archive.open(target) as xml:
+        try:
             return read(xml)
-    except (expat.ExpatError, ElementTree.ParseError):
-        if archive.getinfo(target).file_size > _MAX_REPAIR_BYTES:
-            raise
-        with BytesIO(_repaired_xml(archive.read(target))) as clean:
-            return read(clean)
+        except (expat.ExpatError, ElementTree.ParseError):
+            if archive.getinfo(target).file_size > _MAX_REPAIR_BYTES:
+                raise
+            with repaired_xml_stream(xml) as clean:
+                return read(clean)
+
+
+def has_pivot_table(archive: ZipFile, sheet_path: str) -> bool:
+    """Check for a linked pivot definition without loading the pivot cache."""
+    rels = get_rels_path(sheet_path)
+    if rels not in archive.NameToInfo:
+        return False
+    try:
+        return any(
+            rel.Type == f"{REL_NS}/pivotTable"
+            and rel.TargetMode != "External"
+            and rel.target in archive.NameToInfo
+            for rel in get_dependents(archive, rels)
+        )
+    except _INVALID_PART:
+        # Optional relationship metadata need not prevent reading cell data.
+        return False
 
 
 def worksheet_paths(archive: ZipFile) -> dict[str, str]:
@@ -98,6 +136,30 @@ def worksheet_paths(archive: ZipFile) -> dict[str, str]:
         for node in root.findall("./{*}sheets/{*}sheet")
         if (rel_id := node.get(f"{{{REL_NS}}}id")) in targets
     }
+
+
+def validate_worksheet(source: SourceHandle, sheet: str | None) -> None:
+    """Check the selected XML before an unanalysed native read.
+
+    Calamine accepts duplicate cell attributes and may use the last value,
+    changing a numeric column into text. Expat validates without building a tree.
+    """
+
+    def validate(stream: IO[bytes]) -> None:
+        expat.ParserCreate(namespace_separator="}").ParseFile(stream)
+
+    try:
+        with source.open_backend() as backend, ZipFile(backend) as archive:
+            paths = worksheet_paths(archive)
+            if not sheet:
+                sheet = next(iter(paths), None)
+            if sheet is None or sheet not in paths:
+                raise FormatError(f"Sheet '{sheet}' not found", file_path=source.description)
+            read_xml_part(archive, paths[sheet], validate)
+    except _INVALID_PART as exc:
+        raise FormatError(
+            f"Invalid worksheet XML: {exc}", file_path=source.description, sheet=sheet
+        ) from exc
 
 
 def _count_cache_rows(stream: IO[bytes]) -> tuple[int, int]:
@@ -150,13 +212,24 @@ def formula_cache_counts(
     formulas are evaluated. Results use workbook order and zero is a saved value.
     """
     selected = set(sheets) if sheets is not None else None
-    with (
-        SourceHandle(file_path) as handle,
-        handle.open_backend() as source,
-        ZipFile(source) as archive,
-    ):
-        return {
-            name: read_xml_part(archive, target, _count_cache_rows)
-            for name, target in worksheet_paths(archive).items()
-            if selected is None or name in selected
-        }
+    try:
+        with (
+            SourceHandle(file_path) as handle,
+            handle.open_backend() as source,
+            ZipFile(source) as archive,
+        ):
+            return {
+                name: read_xml_part(archive, target, _count_cache_rows)
+                for name, target in worksheet_paths(archive).items()
+                if selected is None or name in selected
+            }
+    except _INVALID_PART as exc:
+        raise FormatError(
+            f"Cannot read formula caches: {exc}", file_path=describe_source(file_path)
+        ) from exc
+    except OSError as exc:
+        raise FileError(
+            f"Cannot read formula caches: {exc}",
+            file_path=describe_source(file_path),
+            operation="read",
+        ) from exc

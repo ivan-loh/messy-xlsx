@@ -464,52 +464,33 @@ class MessyWorkbook:
             except (OSError, ValueError, TypeError) as e:
                 logger.debug("Formula engine load failed: %s", e)
 
+    def _load_cell_workbook(self, *, data_only: bool) -> tuple[Any, BinaryIO | None]:
+        """Load a workbook and keep any owned stream alive for cell access."""
+        path = self._source_handle.path
+        source: Path | BinaryIO
+        owned: BinaryIO | None = None
+        if path is None:
+            source = owned = self._source_handle.detached_binary()
+        elif path.suffix.lower() == ".xls" and self.format_type in ("xlsx", "xlsm"):
+            source = owned = path.open("rb")
+        else:
+            source = path
+        try:
+            return openpyxl.load_workbook(source, read_only=False, data_only=data_only), owned
+        except BaseException:
+            if owned is not None:
+                owned.close()
+            raise
+
     def _ensure_workbook(self) -> None:
         """Ensure openpyxl workbook is loaded."""
         if self._wb is None:
-            source: Path | BinaryIO
-            owned_source: BinaryIO | None
-            if self._source_handle.path is None:
-                owned_source = self._source_handle.detached_binary()
-                source = owned_source
-            else:
-                owned_source = None
-                source = self._source_handle.path
-            try:
-                self._wb = openpyxl.load_workbook(
-                    source,
-                    read_only=False,
-                    data_only=False,
-                )
-            except BaseException:
-                if owned_source is not None:
-                    owned_source.close()
-                raise
-            self._wb_source = owned_source
+            self._wb, self._wb_source = self._load_cell_workbook(data_only=False)
 
     def _get_cached_cell_value(self, sheet: str, row: int, col: int) -> Any:
         """Read a formula's cached result from a data-only workbook view."""
         if self._cached_wb is None:
-            source: Path | BinaryIO
-            owned_source: BinaryIO | None
-            if self._source_handle.path is None:
-                owned_source = self._source_handle.detached_binary()
-                source = owned_source
-            else:
-                owned_source = None
-                source = self._source_handle.path
-            try:
-                self._cached_wb = openpyxl.load_workbook(
-                    source,
-                    read_only=False,
-                    data_only=True,
-                )
-            except BaseException:
-                if owned_source is not None:
-                    owned_source.close()
-                raise
-            self._cached_wb_source = owned_source
-
+            self._cached_wb, self._cached_wb_source = self._load_cell_workbook(data_only=True)
         return self._cached_wb[sheet].cell(row, col).value
 
     def _get_data_type(self, value: Any) -> str:

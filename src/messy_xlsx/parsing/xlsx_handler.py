@@ -29,6 +29,11 @@ from messy_xlsx.parsing.base_handler import (
 
 logger = logging.getLogger(__name__)
 
+# Keep native conversion bounded on tall sheets without making shallow, wide
+# sheets pay the per-column cost of constructing a frame for every few rows.
+_BATCH_CELLS = 128 * 1024
+_MIN_BATCH_ROWS = 512
+
 # ============================================================================
 # Core
 # ============================================================================
@@ -54,25 +59,23 @@ class XLSXHandler(FormatHandler):
             can_filter = not options.ignore_hidden or options._hidden_dimensions is not None
             if options.data_only and can_filter and not options.cell_range:
                 try:
-                    rows = self._read_cached_values(source, sheet, options)
+                    return self._read_cached_frame(source, sheet, options)
                 except OSError:
                     if source.is_stream:
                         raise
                 except (CalamineError, ValueError, OverflowError) as exc:
                     logger.debug("Retrying XLSX read with openpyxl: %s", exc)
-                else:
-                    return self._to_frame(rows, options, native=True)
             return self._parse_openpyxl(source, sheet, options)
         finally:
             if source is not file_source:
                 source.close()
 
-    def _read_cached_values(
+    def _read_cached_frame(
         self,
         source: SourceHandle,
         sheet: str | None,
         options: ParseOptions,
-    ) -> list[list[Any]]:
+    ) -> pd.DataFrame:
         """Keep per-cell types, including mixed columns and leading-zero text IDs."""
         hidden = options._hidden_dimensions if options.ignore_hidden else None
         with calamine_sheet(source, sheet) as ws:
@@ -89,19 +92,87 @@ class XLSXHandler(FormatHandler):
                     # The output limit counts visible rows. Hidden rows can
                     # occur before the header or anywhere within the window.
                     limit = min(MAX_ROW, limit + len(hidden[0]))
-            rows = self._native_rows(ws, limit)
             merged = [
                 (r1 + 1, c1 + 1, min(r2 + 1, limit), c2 + 1)
                 for (r1, c1), (r2, c2) in ws.merged_cell_ranges or []
                 if r1 < limit
             ]
+            if not merged and not (hidden and any(hidden)) and ws.start == (0, 0):
+                batch_rows = max(_MIN_BATCH_ROWS, _BATCH_CELLS // ws.width)
+                end = min(ws.height, limit) - options.skip_footer
+                start = options.skip_rows + options.header_rows
+                if end - start > 2 * batch_rows:
+                    return self._batched_frame(ws, options, batch_rows, start, end)
+            rows = self._native_rows(ws, limit)
+
+        # Exiting the context closes the file, but this local reference
+        # still owns the native rectangle while merges expand the Python grid.
+        del ws
 
         if merged:
             self._apply_merges(rows, merged, options.merge_strategy)
         if hidden is not None:
             rows = self._visible_rows(rows, *hidden)
         self._clean_cached_values(rows, options)
-        return rows
+        return self._to_frame(rows, options, native=True)
+
+    def _batched_frame(
+        self, ws: CalamineSheet, options: ParseOptions, batch_rows: int, start: int, end: int
+    ) -> pd.DataFrame:
+        """Convert an ordinary rectangle without holding a second Python grid."""
+        records = ws.iter_rows()
+        header = list(islice(records, options.skip_rows, start))
+        if header:
+            self._clean_cached_values(header, options)
+            _, columns = self._generate_column_names(
+                pd.DataFrame(header, dtype=object), options.header_rows
+            )
+        else:
+            columns = [f"col_{idx}" for idx in range(ws.width)]
+
+        frames: list[pd.DataFrame] = []
+        changed: set[int] = set()
+        for offset in range(start, end, batch_rows):
+            rows = list(islice(records, min(batch_rows, end - offset)))
+            self._clean_cached_values(rows, options, offset)
+            part = pd.DataFrame(rows)
+            del rows
+            if not frames:
+                dtypes = part.dtypes
+            else:
+                current = part.dtypes
+                for index in dtypes.index[dtypes != current]:
+                    if dtypes[index].kind not in "if" or current[index].kind not in "if":
+                        changed.add(index)
+            frames.append(part)
+
+        if changed:
+            # Never cast earlier numeric or date batches to object. That
+            # would box nullable integers as floats and dates as Timestamps.
+            positions = sorted(changed)
+            frames = [frame.drop(columns=positions) for frame in frames]
+        frame = pd.concat(frames, ignore_index=True)
+        del frames
+        if changed:
+            original = self._read_changed_columns(
+                ws, options, positions, range(start, end, batch_rows)
+            )
+            frame = pd.concat([frame, original], axis=1).reindex(columns=range(ws.width))
+        frame.columns = columns
+        return frame
+
+    def _read_changed_columns(
+        self, ws: CalamineSheet, options: ParseOptions, positions: list[int], batches: range
+    ) -> pd.DataFrame:
+        """Re-infer only unstable columns from the same decoded worksheet."""
+        values: dict[int, list[Any]] = {i: [] for i in positions}
+        records = islice(ws.iter_rows(), batches.start, batches.stop)
+        for offset in batches:
+            rows = [[row[i] for i in positions] for row in islice(records, batches.step)]
+            self._clean_cached_values(rows, options, offset)
+            for i, column in zip(positions, zip(*rows, strict=True), strict=True):
+                values[i].extend(column)
+        return pd.DataFrame(values)
 
     @staticmethod
     def _native_rows(ws: CalamineSheet, limit: int) -> list[list[Any]]:
@@ -127,13 +198,13 @@ class XLSXHandler(FormatHandler):
         return rows
 
     @staticmethod
-    def _clean_cached_values(rows: list[list[Any]], options: ParseOptions) -> None:
+    def _clean_cached_values(rows: list[list[Any]], options: ParseOptions, offset: int = 0) -> None:
         """Unwrap calamine's empty strings, dates and numeric doubles in one pass."""
         # Calamine already emits an empty value for typed Excel errors.
         # A literal text cell containing an error code is still text.
         na_values = set(options.na_values or [])
         data_start = options.skip_rows + options.header_rows
-        for idx, row in enumerate(rows):
+        for idx, row in enumerate(rows, offset):
             for col, value in enumerate(row):
                 if isinstance(value, str):
                     if not value or (idx >= data_start and value in na_values):
@@ -157,7 +228,7 @@ class XLSXHandler(FormatHandler):
 
         with ExitStack() as stack:
             try:
-                backend_source = stack.enter_context(source.open_backend())
+                backend_source = stack.enter_context(source.open_backend(ooxml=True))
                 wb = openpyxl.load_workbook(
                     backend_source,
                     read_only=True,
@@ -406,7 +477,10 @@ class XLSXHandler(FormatHandler):
         try:
             file_desc = source.description
             try:
-                with source.open_backend() as backend, load_calamine_workbook(backend) as workbook:
+                with (
+                    source.open_backend(ooxml=True) as backend,
+                    load_calamine_workbook(backend) as workbook,
+                ):
                     return list(workbook.sheet_names)
             except OSError:
                 if source.is_stream:
@@ -417,7 +491,7 @@ class XLSXHandler(FormatHandler):
             # Keep the openpyxl workbook inside the borrowed source lifetime.
             try:
                 with (
-                    source.open_backend() as backend_source,
+                    source.open_backend(ooxml=True) as backend_source,
                     closing(openpyxl.load_workbook(backend_source, read_only=True)) as wb,
                 ):
                     return list(wb.sheetnames)
@@ -437,7 +511,7 @@ class XLSXHandler(FormatHandler):
         """Validate that file can be parsed."""
         source = SourceHandle.coerce(file_source)
         try:
-            with source.open_backend() as backend, load_calamine_workbook(backend):
+            with source.open_backend(ooxml=True) as backend, load_calamine_workbook(backend):
                 return True, None
         except Exception as e:
             return False, str(e)

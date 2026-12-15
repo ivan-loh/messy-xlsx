@@ -178,7 +178,7 @@ class CSVHandler(FormatHandler):
                 detected_format="csv",
             )
 
-        if options.header_rows > 1:
+        if options.header_rows > 1 or (options._raw_csv and options.header_rows):
             if len(df) < options.header_rows:
                 raise FormatError(
                     "CSV has fewer rows than requested headers", file_path=source.description
@@ -207,32 +207,56 @@ class CSVHandler(FormatHandler):
 
         # pandas does not support nrows and skipfooter in the same call.
         limit = None if options.skip_footer else options.max_rows
-        if limit is not None and options.header_rows > 1:
+        if limit is not None and (options.header_rows > 1 or options._raw_csv):
             limit += options.header_rows
 
         # Once pandas infers an integer, normalization cannot restore padding.
         # Generated and compound headers receive their names after the read,
         # so defer number conversion to the pipeline for those hinted files.
         dtype: type[str] | dict[str, type[str]] | None = None
-        if not options.infer_csv_numbers or (options.csv_text_columns and options.header_rows != 1):
+        if (
+            options._raw_csv
+            or not options.infer_csv_numbers
+            or (options.csv_text_columns and options.header_rows != 1)
+        ):
             dtype = str
         elif options.csv_text_columns:
             dtype = dict.fromkeys(options.csv_text_columns, str)
 
+        names = None
+        if options._raw_csv:
+            # Without an explicit width the C engine rejects a leading blank
+            # record when skip_blank_lines=False. Probe just the first nonempty
+            # record, then read the original stream with all offsets intact.
+            with source.open_backend() as backend:
+                first = pd.read_csv(
+                    backend,
+                    encoding=encoding,
+                    delimiter=delimiter,
+                    skiprows=skip_rows,
+                    header=None,
+                    nrows=1,
+                    dtype=str,
+                )
+            names = range(first.shape[1])
+
         with source.open_backend() as backend:
             return pd.read_csv(
                 backend,
+                names=names,
                 encoding=encoding,
                 delimiter=delimiter,
                 skiprows=skip_rows,
                 skipfooter=options.skip_footer,
                 nrows=limit,
-                na_values=options.na_values or DEFAULT_NA_VALUES,
+                na_values=[""] if options._raw_csv else options.na_values or DEFAULT_NA_VALUES,
+                keep_default_na=not options._raw_csv,
+                skip_blank_lines=not options._raw_csv,
                 dtype=dtype,
                 # An over-wide first record can make pandas infer a row
                 # index, shifting every subsequent value under the wrong label.
                 index_col=False,
-                header=0 if options.header_rows == 1 else None,
+                header=0 if options.header_rows == 1 and not options._raw_csv else None,
                 engine="python" if options.skip_footer else "c",
                 on_bad_lines="warn",
             )

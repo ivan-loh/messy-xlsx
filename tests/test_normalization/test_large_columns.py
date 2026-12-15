@@ -180,3 +180,17 @@ def test_false_date_matches_and_explicit_text_hints():
     assert result["end"].tolist() == [pd.Timestamp("2023-03-15"), pd.Timestamp("2023-03-16")]
     result = DateNormalizer().normalize(original, {"label": "STRING"})
     pd.testing.assert_series_equal(result["label"], original["label"])
+
+
+@pytest.mark.parametrize("dtype", ["str", "string[python]", "string[pyarrow]"])
+def test_long_clean_labels_and_a_single_late_dirty_record(dtype):
+    labels = [f"Region {i}" for i in range(4096)] + [None]
+    normalizer = WhitespaceNormalizer()
+    clean = pd.DataFrame({"label": pd.array(labels, dtype=dtype)})
+    pd.testing.assert_frame_equal(normalizer.normalize(clean), clean)
+    for late in ["  Region  42 ", "Region\u00a042", "\tRegion\u202842\t"]:
+        source = pd.DataFrame({"label": pd.array([*labels, late], dtype=dtype)})
+        result = normalizer.normalize(source)
+        pd.testing.assert_frame_equal(result.iloc[:-1], clean)
+        assert result["label"].iat[-1] == "Region 42"
+        assert source["label"].iat[-1] == late

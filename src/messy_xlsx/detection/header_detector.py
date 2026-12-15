@@ -34,18 +34,38 @@ def detect_header_row(df: pd.DataFrame, max_scan_rows: int = 10) -> int:
     return 0
 
 
-def looks_like_pivot(values: Iterable[object]) -> bool:
-    """Check a sample of cell values for Excel pivot table labels."""
-    has_total = False
-    has_aggregate = False
-    for value in values:
-        if isinstance(value, str):
-            text = value.strip().lower()
-            if text in ("row labels", "column labels"):
-                return True
-            # Ordinary detail reports often end with a Grand Total row too.
-            has_total |= text == "grand total"
-            has_aggregate |= text.startswith(_PIVOT_AGGREGATES)
-            if has_total and has_aggregate:
-                return True
+def looks_like_pivot(
+    rows: Iterable[Iterable[object]], header_index: int, *, linked: bool = False
+) -> bool:
+    """Look for pivot headings, allowing for stacked headers and report banners."""
+    aggregate_header = False
+    previous_aggregates = 0
+    for index, row in enumerate(rows):
+        axis = total = False
+        aggregates = occupied = 0
+        for value in row:
+            if not isinstance(value, str):
+                occupied += index == header_index - 1 and not pd.isna(value)
+                continue
+            label = value.strip().casefold()
+            occupied += bool(label)
+            axis |= label in ("row labels", "column labels")
+            aggregates += label.startswith(_PIVOT_AGGREGATES)
+            total |= label == "grand total"
+
+        # A linked pivot can follow a report title or filters. Without that
+        # evidence, an isolated mention in a detail record is insufficient.
+        if axis and (linked or index == header_index):
+            return True
+        if axis and index == header_index - 1 and occupied == 1:
+            return True
+        # Pasted pivots can lose their relationships. A band of measures
+        # immediately above the axes is still evidence of a stacked header.
+        if axis and previous_aggregates >= 2 and index <= header_index + 2:
+            return True
+        if total and aggregate_header:
+            return True
+        if linked or index == header_index:
+            aggregate_header |= aggregates > 0
+        previous_aggregates = aggregates
     return False

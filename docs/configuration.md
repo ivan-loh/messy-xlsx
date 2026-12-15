@@ -98,7 +98,17 @@ OOXML header modes behave as follows:
 | `"auto"` | Uses a sufficiently confident detected header, otherwise applies `header_fallback`. |
 | `"manual"` | Retains `skip_rows` and `header_rows`. Use `auto_detect=False` as well when structure analysis itself is not needed. |
 
-`header_fallback` is applied by OOXML `"auto"` mode:
+In the default smart mode a single-column OOXML list starting with a number
+keeps the first number and gets a generated column name. A text label at
+the top of a list takes precedence over later identifiers. To select a
+specific later heading, use `header_patterns`. For a list of text values
+without a label, use `auto_detect=False, header_rows=0`.
+
+When the reader excludes an inferred hidden heading, it generates column
+names and keeps the next visible record. Use `include_hidden=True` to use
+the hidden labels and retain hidden records.
+
+The following fallbacks apply in OOXML `"auto"` mode.
 
 | Fallback | Behavior |
 |---|---|

@@ -25,13 +25,34 @@ def main():
         records = [("001", 0), ("002", 17), ("003", -2)]
         for record in records:
             sheet.append(record)
+        numbers = source.create_sheet("Measurements")
+        readings = [0, 1.25, -8, 3.5]
+        numbers.append([])
+        for reading in readings:
+            numbers.append([reading])
         source.save(path)
         source.close()
 
-        assert api.formula_cache_counts(path) == {sheet.title: (0, 0)}
-        (info,) = api.analyze_excel(path)
-        assert info.header_row == 1
-        frame = api.read_all_sheets(path)[info.name]
+        assert api.formula_cache_counts(path) == {sheet.title: (0, 0), numbers.title: (0, 0)}
+        info, numeric = api.analyze_excel(path)
+        assert (info.name, info.header_row, info.header_rows) == (sheet.title, 1, 1)
+        assert (numeric.name, numeric.header_row, numeric.header_rows) == (numbers.title, 1, 0)
+
+        parser = api.MultiSheetParser(path)
+        raw = parser.read_raw_sheet(
+            info.name, header_row=info.header_row, header_rows=info.header_rows
+        )
+        assert list(raw.columns) == ["Part ID", "Quantity"]
+        assert list(raw.itertuples(index=False, name=None)) == records
+        values = parser.read_raw_sheet(
+            numeric.name, header_row=numeric.header_row, header_rows=numeric.header_rows
+        )
+        assert values.iloc[:, 0].tolist() == readings
+
+        frames = api.read_all_sheets(path)
+        assert list(frames) == [sheet.title, numbers.title]
+        assert frames[numeric.name].iloc[:, 0].tolist() == readings
+        frame = frames[info.name]
         assert list(frame.columns) == ["part_id", "quantity"]
         normalized = [(int(code), quantity) for code, quantity in records]
         assert list(frame.itertuples(index=False, name=None)) == normalized

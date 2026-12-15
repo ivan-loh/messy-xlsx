@@ -126,7 +126,9 @@ for sheet in info:
 parser = MultiSheetParser("data.xlsx")
 for sheet in info:
     if sheet.name in results:
-        raw = parser.read_raw_sheet(sheet.name, header_row=sheet.header_row)
+        raw = parser.read_raw_sheet(
+            sheet.name, header_row=sheet.header_row, header_rows=sheet.header_rows
+        )
 
 # To attempt every sheet instead, use the workbook API
 with MessyWorkbook("data.xlsx") as wb:
@@ -144,7 +146,17 @@ sections together. For the first detected table with hidden rows and columns
 excluded, use `read_excel()`. For separate tables, use `read_excel_tables()`.
 
 To read a subset, pass `sheets=["Sales"]` to `read_all_sheets()`. Only selected
-sheets undergo structure analysis. Set `normalize_numbers=False`,
+sheets undergo structure analysis. If a selected sheet fails to parse,
+the read raises an error. Use `analyze_excel()` to inspect per-sheet skip
+reasons or `to_dataframes(include_errors=True)` to keep successful frames
+alongside the errors.
+
+A numeric list without a label has `header_rows=0`. Pass both offsets shown
+above to keep the first record in a raw preview. For delimited text exports,
+raw previews keep blank records, padded numbers and literal text such as
+`N/A`.
+
+Set `normalize_numbers=False`,
 `normalize_dates=False`, or `normalize_whitespace=False` to turn off individual
 steps. See the [parsing benchmarks](benchmarks/README.md) for timings, peak
 memory and reproduction steps.

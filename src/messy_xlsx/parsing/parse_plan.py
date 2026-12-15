@@ -218,6 +218,7 @@ def resolve_table_config(
         # for a whole sheet. All coordinates are relative to the table here.
         local = replace(
             structure,
+            data_start_row=1,
             header_row=table.header_row - table.start_row + 1 if table.header_row else None,
             header_rows_count=int(table.has_header),
             header_confidence=table.confidence,
@@ -273,14 +274,35 @@ def _resolve_header_rows(
                 f"(found: {structure.header_confidence:.2f}, "
                 f"required: {config.header_confidence_threshold:.2f})"
             )
-    elif (
-        config.header_detection_mode == HeaderDetectionMode.SMART
-        and config.skip_rows == 0
-        and header_is_usable
-    ):
-        skip_rows, header_rows = _detected_header_rows(config, structure)
+    elif config.header_detection_mode == HeaderDetectionMode.SMART and config.skip_rows == 0:
+        if header_is_usable:
+            skip_rows, header_rows = _detected_header_rows(config, structure)
+        elif not config.cell_range and config.header_rows == 1 and not structure.is_empty:
+            # A list with no label and a hidden first heading both need
+            # generated names. Consuming a visible row would lose a record.
+            unlabelled_list = (
+                structure.data_start_col == structure.data_end_col
+                and structure.header_row is None
+                and not structure.header_rows_count
+            )
+            hidden_label = (
+                not config.include_hidden
+                and structure.header_row == structure.data_start_row
+                and structure.header_row in structure.hidden_rows
+            )
+            if unlabelled_list or hidden_label:
+                skip_rows = _visible_before(config, structure, structure.data_start_row)
+                header_rows = 0
 
     return skip_rows, header_rows
+
+
+def _visible_before(config: SheetConfig, structure: StructureInfo, first_row: int) -> int:
+    """Count the rows reaching the reader before a one-based physical row."""
+    offset = first_row - 1
+    if not config.include_hidden:
+        offset -= sum(row < first_row for row in structure.hidden_rows)
+    return max(0, offset)
 
 
 def _detected_header_rows(
@@ -291,12 +313,17 @@ def _detected_header_rows(
     if structure.header_row is None:
         raise ValueError("A detected header row is required")
 
-    skip_rows = max(0, structure.header_row - 1)
-    if structure.hidden_rows and not config.include_hidden:
-        hidden_before_header = sum(row < structure.header_row for row in structure.hidden_rows)
-        skip_rows = max(0, skip_rows - hidden_before_header)
+    skip_rows = _visible_before(config, structure, structure.header_row)
+    headers = structure.header_rows_count
+    if structure.hidden_rows and not config.include_hidden and not config.cell_range:
+        # The reader filters visibility before consuming labels. A hidden
+        # heading must not turn the next visible record into a header.
+        headers -= sum(
+            structure.header_row <= row < structure.header_row + headers
+            for row in structure.hidden_rows
+        )
 
-    return skip_rows, structure.header_rows_count
+    return skip_rows, headers
 
 
 def _resolve_skip_footer(config: SheetConfig, structure: StructureInfo) -> int:
@@ -352,6 +379,7 @@ def resolve_empty_selection(
         if end <= max(cutoff, before):
             continue
         skip = plan.skip_rows
+        headers = plan.header_rows
         header = table.get("header_row")
         if (
             allow_header
@@ -359,12 +387,13 @@ def resolve_empty_selection(
             and table.get("confidence", 0) >= config.header_confidence_threshold
         ):
             skip = visible_through(header - 1)
-        if end <= skip + plan.header_rows:
+            headers = visible_through(header) - skip
+        if end <= skip + headers:
             continue
         # Keep a genuine trailing footer when it still leaves records.
-        if body_end > max(before, cutoff, skip + plan.header_rows):
+        if body_end > max(before, cutoff, skip + headers):
             end = min(end, body_end)
-        fallback = replace(plan, skip_rows=skip, skip_footer=last - end)
+        fallback = replace(plan, skip_rows=skip, header_rows=headers, skip_footer=last - end)
         break
 
     # Skip a predictably empty read. A retry is only needed if normalization

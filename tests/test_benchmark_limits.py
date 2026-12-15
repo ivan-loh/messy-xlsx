@@ -1,0 +1,53 @@
+"""Exercise the benchmark CLI without relying on machine-specific memory usage."""
+
+import json
+import runpy
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.contract
+
+SCRIPT = Path(__file__).resolve().parents[1] / "benchmarks" / "parse.py"
+
+
+def _benchmark(monkeypatch, peaks, *args):
+    samples = iter(peaks)
+
+    def worker(_cmd):
+        result = {"seconds": 0.5, "peak_mib": next(samples), "digest": "same"}
+        return json.dumps(result).encode()
+
+    monkeypatch.setattr(subprocess, "check_output", worker)
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "generated.xlsx", *args])
+    runpy.run_path(str(SCRIPT), run_name="__main__")
+
+
+@pytest.mark.parametrize("args", [(), ("--max-peak-mib", "128.5")])
+def test_peak_limit_is_optional_and_inclusive(monkeypatch, capsys, args):
+    _benchmark(monkeypatch, [120, 128.5, 110], *args)
+    captured = capsys.readouterr()
+    summary = json.loads(captured.out)
+    assert summary["peak_mib"] == 120
+    assert summary["runs"] == 3
+    assert captured.err == ""
+
+
+def test_peak_limit_checks_each_unrounded_worker_and_keeps_json(monkeypatch, capsys):
+    with pytest.raises(SystemExit) as error:
+        _benchmark(monkeypatch, [90, 100.03125, 95], "--max-peak-mib", "100")
+    assert error.value.code == 1
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["peak_mib"] == 95
+    assert "100.03125 MiB" in captured.err
+    assert "--max-peak-mib 100" in captured.err
+
+
+@pytest.mark.parametrize("invalid", ["0", "-1", "nan", "inf"])
+def test_invalid_peak_limit_fails_before_running_workers(monkeypatch, capsys, invalid):
+    with pytest.raises(SystemExit) as error:
+        _benchmark(monkeypatch, [], "--max-peak-mib", invalid)
+    assert error.value.code == 2
+    assert "--max-peak-mib" in capsys.readouterr().err

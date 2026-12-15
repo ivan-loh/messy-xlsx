@@ -326,7 +326,7 @@ class SourceHandle:
             yield stream
 
     @contextmanager
-    def open_backend(self) -> Iterator[BackendSource]:
+    def open_backend(self, *, ooxml: bool = False) -> Iterator[BackendSource]:
         """Yield a path or a byte-normalized stream suitable for parsers.
 
         A few valid binary stream implementations return ``bytearray`` or
@@ -337,7 +337,13 @@ class SourceHandle:
         """
         self._ensure_open()
         if self._path is not None:
-            yield self._path
+            # Both Calamine and openpyxl use a path's suffix to choose a
+            # decoder. Use the already detected format for mislabelled OOXML.
+            if ooxml and self._path.suffix.lower() == ".xls":
+                with self.open_binary() as stream:
+                    yield stream
+            else:
+                yield self._path
             return
 
         if self._snapshot is not None:

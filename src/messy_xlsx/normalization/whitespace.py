@@ -17,8 +17,9 @@ from messy_xlsx.normalization._sample import transform_strings
 
 # A pattern string keeps replacement on Arrow's native path. Its \s is ASCII
 # only, so spell out Python's Unicode whitespace characters for both backends.
-_WHITESPACE = "\t-\r\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000"
-_ALL_WS_PATTERN = f"[{_WHITESPACE}]+"
+_OTHER_WS = "\t-\r\x1c-\x1f\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000"
+_ALL_WS_PATTERN = f"[ {_OTHER_WS}]+"
+_MAY_NEED_CLEANING = f"^ | $|  |[{_OTHER_WS}]"
 _HORIZONTAL_WS_PATTERN = "[ \t\xa0]+"
 
 
@@ -66,6 +67,15 @@ class WhitespaceNormalizer:
                 )
             if kind != "string":
                 return series
+
+        # Both replace and strip can allocate full-size string buffers. A
+        # boolean scan lets long, already-clean labels keep their input data.
+        if (
+            isinstance(series.dtype, pd.StringDtype)
+            and len(series) >= 2048
+            and not series.str.contains(_MAY_NEED_CLEANING, na=False).any()
+        ):
+            return series
 
         return transform_strings(
             series, lambda s: s.str.replace(pattern, " ", regex=True).str.strip()

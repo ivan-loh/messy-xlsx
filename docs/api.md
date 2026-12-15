@@ -71,11 +71,29 @@ detected section separately.
 and `StructureInfo.header_row` are one-based. Bulk selection filters leave
 the detected header available for an explicit `parse_sheet()` call.
 
+`SheetInfo.header_rows` is the number of label rows. For a numeric list
+without a label it is zero and `header_row` points to the first record.
+Pass both fields to `read_raw_sheet()`. Its default is one label row.
+Raw previews of delimited exports retain duplicate column names, blank
+records, leading zeros and literal null-like strings. Empty fields are
+missing values. Quoted newlines belong to the enclosing record.
+
+`analyze_excel()` reports sheet-level format and structure errors in
+`skip_reason` and continues inspecting other sheets. A workbook that cannot
+be opened still raises. `read_all_sheets()` and `parse_all()` raise on a
+selected sheet that fails to parse. Restrict `sheets` to read a known subset.
+For partial results across a workbook, use
+`MessyWorkbook.to_dataframes(include_errors=True)`.
+
 Bulk reads include hidden rows and columns, exclude pivots by default, and
 retain all sections below the header. The default minimum size is two rows
 and one column. A sheet with only column labels has no data rows.
 `min_cols=2` restores the earlier width threshold. Leading blank rows
 contribute to the source offset even beyond the header scan window.
+
+Pivot detection considers headings, stacked measures and Excel pivot
+relationships. A pivot phrase in an ordinary detail cell alone does not
+exclude that sheet. To include summaries, pass `skip_pivots=False`.
 
 ::: messy_xlsx.read_all_sheets
 

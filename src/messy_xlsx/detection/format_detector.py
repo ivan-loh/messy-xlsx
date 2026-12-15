@@ -45,10 +45,20 @@ def mask_quoted_fields(sample: str) -> str:
 
 def is_delimited_table(path: Path) -> bool:
     """Require multiple complete records before overriding an Excel extension."""
+    return excel_content_type(path) == "csv"
+
+
+def excel_content_type(path: Path) -> str | None:
+    """Choose a preview reader from the same signatures used for workbook reads."""
     with path.open("rb") as stream:
         sample = stream.read(HEADER_SIZE + 1)
-    if sample.startswith(tuple(SIGNATURES)):
-        return False
+    for signature, family in SIGNATURES.items():
+        if sample.startswith(signature):
+            return "xlsx" if family == "zip_based" else "xls"
+    return "csv" if _is_delimited_sample(sample) else None
+
+
+def _is_delimited_sample(sample: bytes) -> bool:
     encoding = FormatDetector()._detect_encoding(sample)
     try:
         text = codecs.getincrementaldecoder(encoding)().decode(

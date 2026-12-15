@@ -10,7 +10,8 @@ from collections.abc import Iterable, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from itertools import islice
-from typing import Any, NamedTuple
+from typing import IO, Any, NamedTuple
+from xml.etree.ElementTree import ParseError
 from xml.parsers import expat
 from zipfile import BadZipFile, ZipFile
 
@@ -19,16 +20,20 @@ from openpyxl.cell.read_only import ReadOnlyCell
 from openpyxl.styles.stylesheet import apply_stylesheet
 from openpyxl.utils import coordinate_to_tuple, range_boundaries
 from openpyxl.xml.constants import MAX_COLUMN, SHEET_MAIN_NS
-from openpyxl.xml.functions import iterparse
 from python_calamine import CalamineError
 
-from messy_xlsx._ooxml import read_xml_part, worksheet_paths
+from messy_xlsx._ooxml import has_pivot_table, read_xml_part, worksheet_paths
 from messy_xlsx._source import SourceHandle, SourceInput
-from messy_xlsx._worksheet import calamine_sheet, merged_ranges, worksheet_parser
+from messy_xlsx._worksheet import (
+    calamine_sheet,
+    mark_worksheet_validated,
+    merged_ranges,
+    worksheet_parser,
+)
 from messy_xlsx.cache import StructureCache, get_structure_cache
 from messy_xlsx.detection.header_detector import looks_like_pivot
 from messy_xlsx.detection.locale_detector import LocaleDetector
-from messy_xlsx.exceptions import StructureError
+from messy_xlsx.exceptions import FormatError, StructureError
 from messy_xlsx.models import StructureInfo, TableInfo
 
 # ============================================================================
@@ -66,6 +71,7 @@ class _SheetSample:
     hidden_rows: list[int] = field(default_factory=list)
     hidden_cols: list[int] = field(default_factory=list)
     has_formulas: bool = False
+    has_pivot_table: bool = False
     is_empty: bool = False
 
     def cell(self, row: int, column: int) -> _SampleCell:
@@ -161,6 +167,7 @@ class StructureAnalyzer:
         if file_path is not None and not force:
             cached = self.cache.get(file_path, sheet, variant=cache_variant)
             if cached:
+                mark_worksheet_validated(handle, sheet)
                 return cached
 
         sample = self._read_sample(handle, sheet)
@@ -171,8 +178,11 @@ class StructureAnalyzer:
         metadata = self._detect_metadata_rows(sample, data_region, first.header_row)
         locale_info = self.locale_detector.detect(sample, data_region)
         start = data_region["start_row"]
+        header = first.header_row or start
         is_pivot = looks_like_pivot(
-            value for row in range(start, start + 20) for value in sample.rows.get(row, {}).values()
+            (sample.rows.get(row, {}).values() for row in range(start, start + 20)),
+            header - start,
+            linked=sample.has_pivot_table,
         )
 
         result = StructureInfo(
@@ -222,7 +232,7 @@ class StructureAnalyzer:
                             detection_phase="sheet_lookup",
                         )
                     target = targets[sheet]
-                    sparse, check_hidden = self._inspect_xml(archive, target)
+                    sparse, hidden_end = self._inspect_xml(archive, target)
             except StructureError:
                 raise
             except BadZipFile:
@@ -248,56 +258,79 @@ class StructureAnalyzer:
                     read_xml_part(
                         archive,
                         target,
-                        lambda xml: self._read_layout(xml, sample, archive, check_hidden),
+                        lambda xml: self._read_layout(xml, sample, archive, hidden_end),
                     )
+                    sample.has_pivot_table = has_pivot_table(archive, target)
             except Exception as exc:
                 raise StructureError(
                     f"Cannot read worksheet layout: {exc}", sheet=sheet, detection_phase="layout"
                 ) from exc
 
+        mark_worksheet_validated(handle, sheet)
         return sample
 
-    def _inspect_xml(self, archive: ZipFile, target: str) -> tuple[bool, bool]:
-        """Check sparse dimensions and whether visibility can change beyond the sample."""
-        size = archive.getinfo(target).file_size
-        with archive.open(target) as xml:
-            for _, node in iterparse(xml, events=("start",)):
-                if node.tag == f"{{{SHEET_MAIN_NS}}}dimension":
-                    left, top, right, bottom = range_boundaries(node.get("ref"))
-                    # Calamine allocates a dense native rectangle. If the XML has
-                    # fewer bytes than that rectangle has cells, use sparse records.
-                    if (right - left + 1) * (bottom - top + 1) > size:
-                        return True, True
-                    break
-                if node.tag == f"{{{SHEET_MAIN_NS}}}sheetData":
-                    # Without dimensions, a small sparse XML file may still
-                    # span the whole grid. Stream its physical cells directly.
-                    if size <= 65536:
-                        return True, True
-                    break
+    def _inspect_xml(self, archive: ZipFile, target: str) -> tuple[bool, int | None]:
+        """Check sparse bounds and locate the last block with possible visibility flags.
 
-        # Include the last physical row even when a producer omitted or
-        # underreported its dimension. A bound by column-letter count avoids
-        # converting every cell address in Python. False positives select
-        # streaming analysis, which checks the exact physical coordinates.
-        height, width = 0, 26
-        hidden = False
-        with archive.open(target) as xml:
+        The second result is zero for no flags or None for an unknown bound.
+        """
+        size = archive.getinfo(target).file_size
+        dimension_tag = SHEET_MAIN_NS + "}dimension"
+        data_tag = SHEET_MAIN_NS + "}sheetData"
+
+        def scan(xml: IO[bytes]) -> tuple[bool, int | None]:
+            sparse = False
+            validator = expat.ParserCreate(namespace_separator="}")
+
+            def dimension(tag: str, attrs: dict[str, str]) -> None:
+                # Calamine allocates a dense rectangle. A larger area than
+                # XML byte count warrants a sparse scan, as do small sheets
+                # whose dimensions are omitted entirely.
+                nonlocal sparse
+                if tag == dimension_tag:
+                    left, top, right, bottom = range_boundaries(attrs.get("ref"))
+                    sparse = (right - left + 1) * (bottom - top + 1) > size
+                elif tag == data_tag:
+                    sparse = size <= 65536
+                else:
+                    return
+                validator.StartElementHandler = None
+
+            validator.StartElementHandler = dimension
+            height, width = 0, 26
+            position = hidden_end = 0
+            full_layout = False
             carry = b""
-            while block := xml.read(131072):
+            while block := xml.read(32768):
                 if b"\0" in block:
-                    return True, True
+                    return True, None
+                position += len(block)
                 chunk = carry + block
                 carry = chunk[-32:]
-                hidden |= b"hidden" in chunk
+                # DTD defaults can affect rows after the final literal flag.
+                if validator.StartElementHandler is not None and b"<!DOCTYPE" in chunk:
+                    full_layout = True
+                if b"hidden" in chunk:
+                    hidden_end = position
+                # Hidden sheets receive a complete Expat pass in _read_layout.
+                if not hidden_end or validator.StartElementHandler is not None:
+                    validator.Parse(block, False)
+                    if sparse:
+                        return True, None
+                # Check the last physical row even when the declared range
+                # is too small. Column-letter count bounds the possible width.
                 height = max(height, max(map(int, _ROW_INDEX.findall(chunk)), default=0))
                 if width == 26 and _WIDE_COLUMN.search(chunk):
                     width = 26 + 26**2
-                if width < MAX_COLUMN and _VERY_WIDE_COLUMN.search(chunk):
+                if width == 26 + 26**2 and _VERY_WIDE_COLUMN.search(chunk):
                     width = MAX_COLUMN
                 if height * width > size:
-                    return True, True
-        return height == 0, hidden
+                    return True, None
+            if not hidden_end:
+                validator.Parse(b"", True)
+            return height == 0, None if full_layout else hidden_end
+
+        return read_xml_part(archive, target, scan)
 
     def _native_sample(self, handle: SourceHandle, sheet: str) -> _SheetSample:
         with calamine_sheet(handle, sheet, analyzing=True) as ws:
@@ -331,7 +364,7 @@ class StructureAnalyzer:
         """Read sparse records and files the native reader cannot open."""
         with ExitStack() as resources:
             try:
-                source = resources.enter_context(handle.open_backend())
+                source = resources.enter_context(handle.open_backend(ooxml=True))
                 workbook = openpyxl.load_workbook(
                     source, read_only=True, data_only=True, keep_links=False
                 )
@@ -344,7 +377,19 @@ class StructureAnalyzer:
                 raise StructureError(
                     f"Sheet '{sheet}' not found", sheet=sheet, detection_phase="sheet_lookup"
                 )
-            return self._detect_data_region(workbook[sheet])
+            try:
+                return self._detect_data_region(workbook[sheet])
+            except (
+                FormatError,
+                ParseError,
+                expat.ExpatError,
+                ValueError,
+                IndexError,
+                KeyError,
+            ) as exc:
+                raise StructureError(
+                    f"Cannot read worksheet data: {exc}", sheet=sheet, detection_phase="data"
+                ) from exc
 
     def _detect_data_region(self, ws: Any) -> _SheetSample:
         """Sample the physical cells only, even on a very wide sparse sheet."""
@@ -385,7 +430,7 @@ class StructureAnalyzer:
         return sample
 
     def _read_layout(
-        self, xml: Any, sample: _SheetSample, archive: ZipFile, check_hidden: bool
+        self, xml: Any, sample: _SheetSample, archive: ZipFile, hidden_end: int | None
     ) -> None:
         """Read visibility, formula markers and number styles without loading cell values."""
         start, end = sample.region["start_row"], sample.region["end_row"]
@@ -419,11 +464,19 @@ class StructureAnalyzer:
 
         parser = expat.ParserCreate(namespace_separator="}")
         parser.StartElementHandler = start_element
-        if check_hidden:
+        if hidden_end is None:
             parser.ParseFile(xml)
         else:
-            while row <= sample_end and (block := xml.read(16384)):
+            # An unfinished tag can span blocks. Use Expat's byte position
+            # so that its row or column callback runs before disabling events.
+            while row <= sample_end or parser.CurrentByteIndex < hidden_end:
+                if not (block := xml.read(16384)):
+                    break
                 parser.Parse(block, False)
+            if hidden_end:
+                # Keep validating the rest of the XML without Python callbacks.
+                parser.StartElementHandler = None
+                parser.ParseFile(xml)
         sample.hidden_rows = hidden_rows
         sample.hidden_cols = sorted(hidden_cols)
         if styles:
@@ -475,6 +528,11 @@ class StructureAnalyzer:
                     1 for pattern in header_patterns if re.search(pattern, row_text, re.IGNORECASE)
                 )
 
+            # An identifier in a one-column list is indistinguishable from
+            # a label. Only an explicit pattern can justify skipping records.
+            if total_cols == 1 and row_idx != start_row and not pattern_matches:
+                continue
+
             # A single title can outscore a two-column header, especially if
             # merged. Look past other titles and blanks to the first full row.
             if len(non_empty) == 1 and total_cols > 1 and not pattern_matches:
@@ -510,11 +568,16 @@ class StructureAnalyzer:
             header_like_count = 0
             for val in non_empty:
                 val_str = str(val).lower()
-                # Check for snake_case or common header patterns
-                if re.match(r"^(?:[a-z]|\d+[a-z])[a-z0-9_]*$", val_str) or re.search(
-                    r"\b(id|name|date|time|code|type|status|number|amount|qty|count|total)\b",
-                    val_str,
-                    re.I,
+                # The first label in a list has no neighbouring field names
+                # to corroborate it. Its language and spelling are immaterial.
+                if (
+                    total_cols == 1
+                    or re.match(r"^(?:[a-z]|\d+[a-z])[a-z0-9_]*$", val_str)
+                    or re.search(
+                        r"\b(id|name|date|time|code|type|status|number|amount|qty|count|total)\b",
+                        val_str,
+                        re.I,
+                    )
                 ):  # snake_case
                     header_like_count += 1
 
@@ -527,6 +590,9 @@ class StructureAnalyzer:
                 confidence += 0.05
 
             confidence += min(0.15, 0.05 * pattern_matches)
+
+            if total_cols == 1 and (not header_patterns or pattern_matches):
+                return row_idx, min(1.0, confidence)
 
             # Tiebreaker for multi-row headers: actual column-name rows
             # typically contain underscores (snake_case) while sub-category

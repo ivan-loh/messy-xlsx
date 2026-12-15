@@ -1,6 +1,10 @@
 # Parsing benchmarks
 
-## Results for 0.11.0
+## Reference results for the 0.11.0 checkpoint
+
+These measurements cover commit `7fe9c2a`. Subsequent changes check the
+entire worksheet XML for conflicting attributes and convert large rectangular
+sheets in batches. Rerun the commands below to measure the current checkout.
 
 Each cell gives the median elapsed seconds and median peak resident memory in
 MiB over three fresh Python processes on Linux. The last two columns compare
@@ -34,9 +38,9 @@ dropped. The sample corpus cannot establish equivalence on every workbook.
 
 ## Reproduce on Linux or macOS
 
-Run from a checkout with the two release tags. The older versions require
-`fastexcel`. The following creates a temporary environment and exports each
-tag without switching the working tree.
+Run from a checkout with both release tags and the checkpoint. The older
+versions require `fastexcel`. The following creates a temporary environment
+and exports each revision without switching the working tree.
 
 ```bash
 work=$(mktemp -d)
@@ -46,12 +50,12 @@ python_bin="$work/venv/bin/python"
     openpyxl==3.1.5 python-calamine==0.10.0 fastexcel==0.21.0
 "$python_bin" benchmarks/generate.py "$work/three.xlsx"
 
-for tag in v0.9.0 v0.10.0
+for tag in v0.9.0 v0.10.0 7fe9c2a
 do
     mkdir "$work/$tag"
     git archive "$tag" src | tar -x -C "$work/$tag"
 done
-for source_dir in "$work/v0.9.0/src" "$work/v0.10.0/src" "$PWD/src"
+for source_dir in "$work/v0.9.0/src" "$work/v0.10.0/src" "$work/7fe9c2a/src" "$PWD/src"
 do
     export PYTHONPATH="$source_dir"
     "$python_bin" benchmarks/parse.py tests/samples/job_operations.xlsx
@@ -69,6 +73,21 @@ with number normalization disabled and once through the raw handler. It
 includes only library work. It omits application code, JSON serialization and
 database writes. The raw and numbers-off reads are checked for presence. The
 hash covers the main normalized result. Use `--runs` to change the sample count.
+
+### Check a memory budget
+
+Set `--max-peak-mib` to a positive, finite number to check the peak RSS of
+each worker. The following example allows up to 256 MiB per process.
+
+```bash
+PYTHONPATH=src "$python_bin" benchmarks/parse.py "$work/three.xlsx" --max-peak-mib 256
+```
+
+The benchmark finishes all runs and prints the usual JSON summary, where
+`peak_mib` is the rounded median. If any unrounded peak exceeds the limit,
+the benchmark reports the highest peak and the limit on stderr and exits
+with status 1. This check runs after measurement and does not cap allocations.
+By default there is no memory limit.
 
 ## Lessons from related readers
 
