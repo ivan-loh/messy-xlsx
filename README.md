@@ -169,6 +169,7 @@ and mixed-type columns are coerced to strings.
 ## Dependencies
 
 - Python >= 3.11
+- defusedxml >= 0.7.1
 - python-calamine >= 0.10.0
 - openpyxl >= 3.1.5
 - pandas >= 3.0

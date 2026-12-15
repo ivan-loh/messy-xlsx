@@ -55,6 +55,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are swapped.
 - Checked worksheet XML beyond the sampled rows. Conflicting attributes
   raise typed errors. Recoverable duplicate attributes keep row order.
+- Read workbook metadata with `defusedxml` and reject document type
+  declarations in the workbook part.
 - Recovered readable cells from workbooks with damaged display metadata or
   a broken package manifest. Preserved hidden dimensions on cached reads.
 - Kept inferred table boundaries stable across trailing styles and merges.

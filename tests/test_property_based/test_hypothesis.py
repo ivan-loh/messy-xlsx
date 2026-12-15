@@ -42,6 +42,7 @@ def test_rectangular_data_preserves_order_and_values(literal_workbook, height, w
 @example(text="NA")
 @example(text="#N/A")
 @example(text="雪\r\nß")
+@example(text="A\nB\rC\r\nD & <t>A1</t>")
 def test_literal_text_survives_raw_read(literal_workbook, text):
     source = literal_workbook([["Key", "Text"], [3, text], [4, "end"]])
     with MessyWorkbook(source) as book:

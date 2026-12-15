@@ -34,6 +34,23 @@ def _rewrite(path, replacements):
             new.writestr(part, data)
 
 
+def test_workbook_document_type_is_rejected_without_modifying_the_input(tmp_path):
+    path = tmp_path / "generated.xlsx"
+    book = openpyxl.Workbook()
+    book.active.append(["Item", "Units"])
+    book.active.append(["A", 3])
+    book.save(path)
+    book.close()
+    assert formula_cache_counts(path) == {"Sheet": (0, 0)}
+    _rewrite(path, {"xl/workbook.xml": [(b"<workbook ", b"<!DOCTYPE workbook><workbook ")]})
+    original = path.read_bytes()
+    with pytest.raises(FormatError):
+        formula_cache_counts(path)
+    with pytest.raises(StructureError):
+        read_excel(path)
+    assert path.read_bytes() == original
+
+
 @pytest.mark.parametrize(
     ("part", "anchor", "replacement"),
     [

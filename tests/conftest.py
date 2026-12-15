@@ -3,10 +3,12 @@ Pytest configuration and fixtures for messy-xlsx tests.
 """
 
 import io
+import re
 import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
+from xml.sax.saxutils import escape
 
 import openpyxl
 import pytest
@@ -222,25 +224,33 @@ def _literal_workbook(rows, *, position=1):
     output = io.BytesIO()
     book = openpyxl.Workbook()
     sheet = book.active
+    literals = {}
     for row_number, values in enumerate(rows, 1):
         for column, value in enumerate(values, 1):
-            cell = sheet.cell(row_number, column, value)
-            if isinstance(value, str):
-                # This generator supplies literal text, including leading '='.
-                cell.data_type = "s"
+            cell = sheet.cell(row_number, column)
+            if isinstance(value, str) and value:
+                # The writer can translate newlines in its temporary XML file.
+                # Give each text cell a placeholder and insert the literal bytes
+                # after serialization, independent of the platform's line endings.
+                cell.value = cell.coordinate
+                text = escape(value, {"\r": "&#13;", "\n": "&#10;"})
+                literals[cell.coordinate.encode()] = text.encode("utf-8")
+            else:
+                cell.value = value
     book.save(output)
     book.close()
-    # Excel writers vary in how they encode bare CR and whitespace-only
-    # strings. Make whitespace significant in the actual OOXML so there is
-    # one expected value on systems with and without lxml.
     result = io.BytesIO()
     with zipfile.ZipFile(output) as original, zipfile.ZipFile(result, "w") as target:
         for entry in original.infolist():
             content = original.read(entry)
-            if entry.filename.startswith("xl/worksheets/"):
-                content = content.replace(b"<t>", b'<t xml:space="preserve">')
-                content = content.replace(b"\r", b"&#13;")
+            if entry.filename == "xl/worksheets/sheet1.xml":
+                content = re.sub(
+                    rb"<t>([A-Z]+[0-9]+)</t>",
+                    lambda m: b'<t xml:space="preserve">' + literals.pop(m[1]) + b"</t>",
+                    content,
+                )
             target.writestr(entry, content)
+    assert not literals, "Every literal cell must have been written"
     result.seek(position)
     return result
 

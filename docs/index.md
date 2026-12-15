@@ -53,6 +53,7 @@ Use `MessyWorkbook` for buffers, CSV/TSV files, and unfiltered all-sheet reads.
 ## Requirements
 
 - Python >= 3.11
+- defusedxml >= 0.7.1
 - python-calamine >= 0.10.0
 - numpy >= 2.4
 - openpyxl >= 3.1.5

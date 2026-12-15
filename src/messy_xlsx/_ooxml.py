@@ -6,11 +6,11 @@ import re
 from collections.abc import Callable, Iterable
 from io import BytesIO
 from typing import IO, TypeVar
-from xml.etree import ElementTree
 from xml.parsers import expat
 from zipfile import BadZipFile, ZipFile
 from zlib import error as ZlibError
 
+from defusedxml import ElementTree
 from openpyxl.packaging.relationship import get_dependents, get_rels_path
 from openpyxl.xml.constants import REL_NS, SHEET_MAIN_NS
 
@@ -127,7 +127,9 @@ def has_pivot_table(archive: ZipFile, sheet_path: str) -> bool:
 def worksheet_paths(archive: ZipFile) -> dict[str, str]:
     """Resolve the workbook's own sheet relationships, including absolute targets."""
     root = read_xml_part(
-        archive, "xl/workbook.xml", lambda stream: ElementTree.parse(stream).getroot()
+        archive,
+        "xl/workbook.xml",
+        lambda stream: ElementTree.parse(stream, forbid_dtd=True).getroot(),
     )
     relations = get_dependents(archive, "xl/_rels/workbook.xml.rels")
     targets = {rel.Id: rel.target for rel in relations if rel.TargetMode != "External"}

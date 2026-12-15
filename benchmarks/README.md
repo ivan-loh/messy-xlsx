@@ -47,7 +47,7 @@ work=$(mktemp -d)
 python3.11 -m venv "$work/venv"
 python_bin="$work/venv/bin/python"
 "$python_bin" -m pip install numpy==2.4.6 pandas==3.0.6 pyarrow==25.0.1 \
-    openpyxl==3.1.5 python-calamine==0.10.0 fastexcel==0.21.0
+    openpyxl==3.1.5 python-calamine==0.10.0 fastexcel==0.21.0 defusedxml==0.7.1
 "$python_bin" benchmarks/generate.py "$work/three.xlsx"
 
 for tag in v0.9.0 v0.10.0 7fe9c2a
