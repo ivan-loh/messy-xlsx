@@ -8,6 +8,8 @@ import re
 
 import pandas as pd
 
+from messy_xlsx.normalization._columns import identifier_column
+
 # ============================================================================
 # Config
 # ============================================================================
@@ -42,25 +44,7 @@ NUMERIC_PATTERNS = [
 ]
 
 TEXT_ID_PATTERNS = [
-    r"^id$",
-    r".*_id$",
-    r".*id$",
-    r".*number$",
-    r".*code$",
-    r".*ref$",
-    r".*key$",
-    r"^sku$",
-    r".*sku$",
-    r".*zip.*",
-    r".*postal.*",
-    r"account.*code.*",
-    r".*batch.*",
-    r"tracking.*",
-    r"invoice.*number.*",
-    r"order.*number.*",
-    r"customer.*id.*",
-    r"employee.*id.*",
-    r"product.*id.*",
+    r"^(?:batch|tracking)$",
     r".*phone.*",
     r".*fax.*",
     r".*ssn.*",
@@ -123,6 +107,9 @@ class SemanticTypeInference:
         for pattern in DATE_PATTERNS:
             if re.match(pattern, col_lower):
                 return "TIMESTAMP"
+
+        if identifier_column(col_name):
+            return "VARCHAR"
 
         for pattern in TEXT_ID_PATTERNS:
             if re.match(pattern, col_lower):

@@ -82,3 +82,8 @@ class TestNumberNormalizer:
         df = pd.DataFrame({"balance": [f"1{grouping}234", f"12{grouping}345{grouping}678"]})
         result = normalizer.normalize(df)
         assert result["balance"].tolist() == [1234, 12345678]
+
+
+def test_ambiguous_dotted_dates_survive_in_a_mixed_numeric_column():
+    mixed = pd.DataFrame({"Values": ["1,23", "2.34", "3,45", "31.12.2025"]})
+    pd.testing.assert_frame_equal(NumberNormalizer().normalize(mixed), mixed)

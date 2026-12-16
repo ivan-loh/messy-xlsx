@@ -268,7 +268,7 @@ def test_raw_and_normalized_readers_follow_workbook_bytes(tmp_path, source_ext, 
     )
     assert list(frame.columns) == labels
     assert frame.values.tolist() == records
-    expected = {"item_id": [7, 123], "quantity": [2, -3]}
+    expected = {"item_id": ["0007", "0123"], "quantity": [2, -3]}
     assert parser.parse_all()["Data"].to_dict("list") == expected
     with MessyWorkbook(renamed) as book:
         assert book.format_type == source_ext
@@ -304,3 +304,49 @@ def test_raw_preview_accepts_compound_headers_after_a_banner(tmp_path, kind):
     assert actual.values.tolist() == records
     with pytest.raises(ValueError, match="header_rows"):
         parser.read_raw_sheet(info.name, header_rows=-1)
+
+
+@pytest.mark.parametrize("ext", ["xls", "xlsx"])
+def test_numeric_id_conversion_depends_on_padding_and_label(tmp_path, ext):
+    path = tmp_path / f"text-cells.{ext}"
+    labels = ["ID", "Order Number", "ZIP", "SKU", "batchId", "Count", "Tracking Cost", "Paid"]
+    _write(
+        path,
+        [
+            labels,
+            ["001", "004", "02110", "00A", "001", "003", "004", "005"],
+            ["2", "005", "94000", "001", "2", "015", "020", "025"],
+            ["NIL", "006", "81000", "002", "3", "007", "008", "009"],
+        ],
+    )
+    expected = pd.DataFrame(
+        {
+            "id": ["001", "2", None],
+            "order_number": ["004", "005", "006"],
+            "zip": ["02110", "94000", "81000"],
+            "sku": ["00A", "001", "002"],
+            "batch_id": ["001", "2", "3"],
+            "count": [3, 15, 7],
+            "tracking_cost": [4, 20, 8],
+            "paid": [5, 25, 9],
+        }
+    )
+    for frame in [read_excel(path), read_all_sheets(path)["Data"]]:
+        pd.testing.assert_frame_equal(frame, expected, check_exact=True)
+
+
+def test_native_id_formats_and_unpadded_data_stay_numeric(tmp_path):
+    path = tmp_path / "formats.xlsx"
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.append(["ID", "SKU", "Item Code", "Batch Size"])
+    for i in range(3):
+        sheet.append([i, str(i), f"0.{i}", f"00{i}"])
+        sheet.cell(i + 2, 1).number_format = "00000"
+    book.save(path)
+    book.close()
+    expected = pd.DataFrame(
+        {"id": [0, 1, 2], "sku": [0, 1, 2], "item_code": [0.0, 0.1, 0.2], "batch_size": [0, 1, 2]}
+    )
+    pd.testing.assert_frame_equal(read_excel(path), expected)
+    pd.testing.assert_frame_equal(read_all_sheets(path)["Sheet"], expected)

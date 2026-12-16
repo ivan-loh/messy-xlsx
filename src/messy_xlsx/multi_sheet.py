@@ -101,6 +101,7 @@ class MultiSheetOptions:
     # Independent switches for consumers that normalize their own text.
     normalize_dates: bool = True
     normalize_whitespace: bool = True
+    type_hints: dict[str, str] = field(default_factory=dict, kw_only=True)
 
 
 # ============================================================================
@@ -416,6 +417,7 @@ class MultiSheetParser:
             ensure_type_consistency=self.options.ensure_type_consistency,
             decimal_separator=self.options.decimal_separator,
             thousands_separator=self.options.thousands_separator,
+            type_hints=self.options.type_hints,
         )
 
 

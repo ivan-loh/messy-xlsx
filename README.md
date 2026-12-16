@@ -188,6 +188,18 @@ are missing or ambiguous.
 
 ### Normalization options
 
+Excel text IDs such as `"0007"` keep their leading zeros in columns like
+`Order ID`, `SKU`, and `ZIP`. Numeric cells retain their stored values, even
+when Excel displays extra zeros. Set a text hint for CSV, TSV, or a custom
+header. Hints accept both the original header and its sanitized name.
+
+```python
+from messy_xlsx import read_all_sheets, read_excel
+
+orders = read_excel("orders.csv", type_hints={"order_id": "TEXT"})
+sheets = read_all_sheets("orders.xlsx", type_hints={"Order ID": "INTEGER"})
+```
+
 Set `normalize_numbers=False`,
 `normalize_dates=False`, or `normalize_whitespace=False` to turn off individual
 steps. See the [parsing benchmarks](https://github.com/ivan-loh/messy-xlsx/blob/main/benchmarks/README.md) for timings, peak

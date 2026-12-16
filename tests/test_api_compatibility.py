@@ -75,6 +75,8 @@ CONSTRUCTORS = {
         sheet_filter=None,
         normalize_dates=True,
         normalize_whitespace=True,
+        type_hints={},
+        keyword_only=("type_hints",),
     ),
     "MultiSheetParser": _call("file_path", options=None),
     "SheetConfig": _call(

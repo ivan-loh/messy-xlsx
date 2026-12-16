@@ -386,7 +386,7 @@ class TestSparseDataHandling:
         df = sheets["Data"]
 
         assert df.to_dict("list") == {
-            "id": [1, 2, 3],
+            "id": ["001", "002", "003"],
             "name": ["A", "B", "C"],
             "value": [100, 200, 300],
             "status": ["OK", "OK", "FAIL"],
@@ -401,14 +401,15 @@ class TestSparseDataHandling:
 class TestDataIntegrity:
     """Test that data values are preserved correctly."""
 
-    def test_numeric_values_preserved(self, plant_column_xlsx):
-        """Test numeric values aren't corrupted."""
+    def test_padded_ids_and_explicit_numeric_conversion(self, plant_column_xlsx):
         sheets = read_all_sheets(plant_column_xlsx)
         df = sheets["Data"]
 
-        assert df["id"].tolist() == [1, 2, 3, 4, 5]
+        assert df["id"].tolist() == [f"{n:03d}" for n in range(1, 6)]
         raw = read_all_sheets(plant_column_xlsx, normalize_numbers=False)
-        assert raw["Data"]["id"].tolist() == [f"{n:03d}" for n in range(1, 6)]
+        assert raw["Data"]["id"].tolist() == df["id"].tolist()
+        numeric = read_all_sheets(plant_column_xlsx, type_hints={"id": "INTEGER"})
+        assert numeric["Data"]["id"].tolist() == [1, 2, 3, 4, 5]
 
     def test_special_characters_in_data_preserved(self, concatenated_key_xlsx):
         """Test that special chars in data (not headers) are preserved."""
@@ -442,7 +443,7 @@ class TestBigQueryCompatibility:
 
         table = pa.Table.from_pandas(sheets["Data"], preserve_index=False)
         assert table.to_pydict() == {
-            "id": list(range(1, 6)),
+            "id": [f"{n:03d}" for n in range(1, 6)],
             "name": [f"Item {letter}" for letter in "ABCDE"],
             "plant": ["1&3", "3", "1&3", "3", "1"],
         }
@@ -499,7 +500,7 @@ class TestMultipleSheetsCombined:
                 "qty": [10, 5],
                 "price": [99.99, 149.99],
             },
-            "ShallowHeader": {"id": [1, 2], "name": ["Alpha", "Beta"], "value": [100, 200]},
+            "ShallowHeader": {"id": ["001", "002"], "name": ["Alpha", "Beta"], "value": [100, 200]},
         }
 
     def test_all_sheets_clean_columns(self, deep_header_xlsx):

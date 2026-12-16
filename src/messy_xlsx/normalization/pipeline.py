@@ -4,9 +4,12 @@
 # Imports
 # ============================================================================
 
+from dataclasses import dataclass
+
 import numpy as np
 import pandas as pd
 
+from messy_xlsx.normalization._columns import identifier_column, resolve_hints
 from messy_xlsx.normalization.dates import DateNormalizer
 from messy_xlsx.normalization.missing_values import MissingValueHandler
 from messy_xlsx.normalization.numbers import NumberNormalizer
@@ -17,6 +20,17 @@ from messy_xlsx.normalization.whitespace import WhitespaceNormalizer
 # ============================================================================
 # Core
 # ============================================================================
+
+
+@dataclass(frozen=True, slots=True)
+class _ColumnKey:
+    """Disambiguate duplicate fields without changing name-based inference."""
+
+    position: int
+    name: str
+
+    def __str__(self) -> str:
+        return self.name
 
 
 class NormalizationPipeline:
@@ -30,10 +44,14 @@ class NormalizationPipeline:
         preserve_linebreaks: bool = False,
         use_extended_missing_list: bool = False,
         preserve_types: bool = True,
+        *,
+        infer_column_locale: bool = False,
     ):
         """Initialize pipeline."""
         self.whitespace = WhitespaceNormalizer()
-        self.numbers = NumberNormalizer(decimal_separator, thousands_separator)
+        self.numbers = NumberNormalizer(
+            decimal_separator, thousands_separator, infer_column_locale=infer_column_locale
+        )
         self.missing = MissingValueHandler(
             extra_missing_values,
             use_extended_list=use_extended_missing_list,
@@ -53,10 +71,14 @@ class NormalizationPipeline:
         """Apply full normalization pipeline."""
         skip_steps = skip_steps or []
 
+        explicit = bool(semantic_hints)
         if semantic_hints is None:
             semantic_hints = self.type_inference.infer_types(df)
 
         df, labels, weights = self._prepare(df, semantic_hints, skip_steps)
+        if explicit and not semantic_hints.keys() <= set(labels):
+            df, weights, semantic_hints = self._bind_aliases(df, labels, weights, semantic_hints)
+
         if "numbers" not in skip_steps:
             if weights is None:
                 df = self.numbers.normalize(df, semantic_hints)
@@ -72,8 +94,39 @@ class NormalizationPipeline:
 
         if weights is not None:
             df = df.iloc[:, np.repeat(np.arange(len(weights)), weights)]
+        if df.columns is not labels:
             df.columns = labels
         return df
+
+    @staticmethod
+    def _bind_aliases(
+        df: pd.DataFrame,
+        labels: pd.Index,
+        weights: np.ndarray | None,
+        hints: dict[str, str],
+    ) -> tuple[pd.DataFrame, np.ndarray | None, dict[str, str]]:
+        """Resolve aliases on surviving labels, after missing columns have dropped."""
+        by_position = resolve_hints(labels.tolist(), hints)
+        if weights is not None:
+            # Each run needed cleanup only once. Split it where hints differ
+            # so identical values can still produce different output types.
+            values = np.asarray(by_position, dtype=object)
+            ends = weights.cumsum()
+            changes = np.flatnonzero(values[1:] != values[:-1]) + 1
+            boundaries = np.union1d(ends, changes)
+            if len(boundaries) != len(ends):
+                df = df.iloc[:, np.searchsorted(ends, boundaries)]
+                weights = np.diff(boundaries, prepend=0)
+            by_position = values[boundaries - 1].tolist()
+
+        if df.columns.has_duplicates:
+            # Temporary keys distinguish repeated labels during conversion.
+            df = df.copy(deep=False)
+            df.columns = [_ColumnKey(i, str(label)) for i, label in enumerate(df.columns)]
+        resolved = {
+            col: hint for col, hint in zip(df.columns, by_position, strict=True) if hint is not None
+        }
+        return df, weights, resolved
 
     def _prepare(
         self, df: pd.DataFrame, semantic_hints: dict[str, str], skip_steps: list[str]
@@ -105,6 +158,8 @@ class NormalizationPipeline:
                 keep = np.zeros(len(starts), dtype=bool)
                 keep[retained] = True
                 labels = labels[np.repeat(keep, lengths)]
+        else:
+            labels = df.columns
 
         return df, labels, weights
 
@@ -115,37 +170,43 @@ class NormalizationPipeline:
         if len(df.columns) < 64 or df.empty:
             return None
 
-        starts: list[int] = []
+        candidates = self.numbers._string_positions(df)
+        if len(candidates) < 2:
+            return None
+        # Iterate the candidate columns directly. Positional indexing inside
+        # the loop is expensive, and iterating a numeric column is unnecessary.
+        text = df if len(candidates) == len(df.columns) else df.iloc[:, candidates]
+        repeated = np.zeros(len(df.columns), dtype=bool)
         previous = None
         previous_rule = None
-        for position, dtype in enumerate(df.dtypes):
-            if not (pd.api.types.is_object_dtype(dtype) or isinstance(dtype, pd.StringDtype)):
-                previous = None
-                starts.append(position)
-                continue
-
-            label = df.columns[position]
-            rule = hints.get(label), self.dates._column_name_suggests_date(str(label))
-            series = df.iloc[:, position]
-            if previous is not None and rule == previous_rule and dtype == previous.dtype:
-                if pd.api.types.is_object_dtype(dtype):
+        last = -1
+        for position, (label, series) in zip(candidates, text.items(), strict=True):
+            rule = (
+                hints.get(label),
+                identifier_column(str(label)),
+                self.dates._column_name_suggests_date(str(label)),
+            )
+            if (
+                previous is not None
+                and position == last + 1
+                and rule == previous_rule
+                and series.dtype == previous.dtype
+            ):
+                if pd.api.types.is_object_dtype(series.dtype):
                     # Equality alone cannot distinguish True, 1 and 1.0.
-                    same = all(
+                    repeated[position] = all(
                         a is b
                         for a, b in zip(
                             series.to_numpy(copy=False), previous.to_numpy(copy=False), strict=True
                         )
                     )
                 else:
-                    same = series.equals(previous)
-                if same:
-                    continue
-            starts.append(position)
-            previous, previous_rule = series, rule
+                    repeated[position] = series.equals(previous)
+            last, previous, previous_rule = position, series, rule
 
-        if len(starts) == len(df.columns):
+        if not repeated.any():
             return None
-        positions = np.asarray(starts, dtype=np.intp)
+        positions = np.flatnonzero(~repeated)
         return positions, np.diff(positions, append=len(df.columns))
 
     def analyze(self, df: pd.DataFrame) -> dict:

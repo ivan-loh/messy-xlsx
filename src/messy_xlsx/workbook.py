@@ -26,6 +26,8 @@ from messy_xlsx.formulas.config import FormulaConfig, FormulaEvaluationMode
 from messy_xlsx.formulas.engine import FormulaEngine
 from messy_xlsx.models import EXCEL_ERRORS, CellValue, SheetConfig, SheetError, StructureInfo
 from messy_xlsx.normalization.pipeline import NormalizationPipeline
+from messy_xlsx.parsing.base_handler import ParseOptions
+from messy_xlsx.parsing.csv_handler import csv_text_targets
 from messy_xlsx.parsing.handler_registry import HandlerRegistry
 from messy_xlsx.parsing.parse_plan import (
     ParsePlan,
@@ -363,6 +365,8 @@ class MessyWorkbook:
         self,
         sheet: str,
         config: SheetConfig | None = None,
+        *,
+        detected_locale: str | None = None,
     ) -> pd.DataFrame:
         """Parse a sheet to DataFrame with normalization."""
         config = config or self._sheet_config
@@ -372,7 +376,9 @@ class MessyWorkbook:
         reuse = analyze and config.evaluate_formulas and not config.cell_range
         with self._share_worksheet(sheet, enabled=reuse):
             structure = self._analyze_structure(sheet, config) if analyze else None
-            plan = compile_parse_plan(config, structure, format_type)
+            plan = compile_parse_plan(
+                config, structure, format_type, detected_locale=detected_locale
+            )
             plan, recovery = resolve_empty_selection(config, structure, plan)
             df = self._read_frame(sheet, plan)
 
@@ -420,15 +426,32 @@ class MessyWorkbook:
 
     def _read_frame(self, sheet: str, plan: ParsePlan) -> pd.DataFrame:
         """Read and normalize one selection without applying caller filters."""
-        with self._registry_source() as source:
-            df = self._registry.parse(
-                source,
-                sheet=sheet,
-                options=plan.to_parse_options(),
-                format_type=self.format_type,
-            )
+        options = plan.to_parse_options()
+        raw = self._parse_frame(sheet, options)
+        result = self._normalize_frame(raw, plan)
 
-        return self._normalize_frame(df, plan)
+        # CSV inference happens before empty columns can be dropped. Only
+        # repeat a read if that changed which surviving fields need text.
+        if (
+            options.csv_text_columns
+            and options.infer_csv_numbers
+            and options.header_rows == 1
+            and len(result.columns) != len(raw.columns)
+            and self.format_type in ("csv", "tsv", "txt")
+        ):
+            before = csv_text_targets(raw.columns.tolist(), options)
+            after = csv_text_targets(result.columns.tolist(), options)
+            if set(before).intersection(result.columns) != set(after):
+                del raw, result
+                options.csv_text_columns = after
+                return self._normalize_frame(self._parse_frame(sheet, options), plan)
+        return result
+
+    def _parse_frame(self, sheet: str, options: ParseOptions) -> pd.DataFrame:
+        with self._registry_source() as source:
+            return self._registry.parse(
+                source, sheet=sheet, options=options, format_type=self.format_type
+            )
 
     @staticmethod
     def _normalize_frame(df: pd.DataFrame, plan: ParsePlan) -> pd.DataFrame:
@@ -438,6 +461,7 @@ class MessyWorkbook:
                 thousands_separator=plan.thousands_separator,
                 use_extended_missing_list=plan.use_extended_missing_list,
                 preserve_types=plan.preserve_types,
+                infer_column_locale=plan.infer_column_locale,
             )
 
             df = pipeline.normalize(

@@ -54,9 +54,12 @@ def main():
         assert frames[numeric.name].iloc[:, 0].tolist() == readings
         frame = frames[info.name]
         assert list(frame.columns) == ["part_id", "quantity"]
-        normalized = [(int(code), quantity) for code, quantity in records]
-        assert list(frame.itertuples(index=False, name=None)) == normalized
+        assert list(frame.itertuples(index=False, name=None)) == records
         assert frame.equals(api.read_excel(str(path)))
+        numeric_ids = api.read_all_sheets(path, type_hints={"part_id": "INTEGER"})[info.name]
+        assert list(numeric_ids.itertuples(index=False, name=None)) == [
+            (int(code), quantity) for code, quantity in records
+        ]
         preserved = api.read_all_sheets(path, normalize_numbers=False)[info.name]
         assert list(preserved.itertuples(index=False, name=None)) == records
         with parser.open_views() as views:

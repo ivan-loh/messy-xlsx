@@ -19,6 +19,7 @@ import pandas as pd
 from messy_xlsx._source import SourceHandle
 from messy_xlsx.detection.format_detector import mask_quoted_fields
 from messy_xlsx.exceptions import FormatError
+from messy_xlsx.normalization._columns import resolve_hints
 from messy_xlsx.parsing.base_handler import (
     FileSource,
     FormatHandler,
@@ -61,17 +62,21 @@ class MetadataRowDetector:
         max_check: int = 15,
     ) -> int:
         """Read a bounded sample of CSV records and count leading metadata rows."""
+        sample = self.read_sample(file_path, encoding)
+        return self.detect_skip_rows_from_text(sample, delimiter, max_check)
+
+    @staticmethod
+    def read_sample(file_path: str | Path | BinaryIO, encoding: str) -> str:
+        """Share a bounded sample between preamble detection and text hints."""
         try:
             if isinstance(file_path, (str, Path)):
                 with open(file_path, encoding=encoding, newline="") as stream:
-                    sample = stream.read(65536)
-            else:
-                decoder = codecs.getincrementaldecoder(encoding)()
-                sample = decoder.decode(file_path.read(65536), final=False)
+                    return stream.read(65536)
+            decoder = codecs.getincrementaldecoder(encoding)()
+            return decoder.decode(file_path.read(65536), final=False)
         except (UnicodeDecodeError, ValueError, OSError) as exc:
             logger.debug("Cannot sample CSV metadata: %s", exc)
-            return 0
-        return self.detect_skip_rows_from_text(sample, delimiter, max_check)
+            return ""
 
     def detect_skip_rows_from_text(
         self,
@@ -108,6 +113,32 @@ class MetadataRowDetector:
                 continue
             return idx
         return 0
+
+
+def _sample_header(sample: str, delimiter: str, skip_rows: int) -> list[str] | None:
+    """Use the sampled header only when its pandas labels are unambiguous."""
+    try:
+        with io.StringIO(sample.lstrip("\ufeff"), newline="") as stream:
+            rows = csv.reader(stream, delimiter=delimiter, strict=True)
+            header = next(islice(rows, skip_rows, None), None)
+            if not header or not stream.read(1):
+                return None
+            if len(set(header)) != len(header) or not all(name.strip() for name in header):
+                return None
+            return header
+    except (csv.Error, ValueError):
+        return None
+
+
+def csv_text_targets(labels: list[str], options: ParseOptions) -> tuple[str, ...]:
+    """Resolve text hints while respecting literal non-text overrides."""
+    hints = dict.fromkeys(options._csv_hint_names, "")
+    hints.update(dict.fromkeys(options.csv_text_columns, "TEXT"))
+    return tuple(
+        name
+        for name, hint in zip(labels, resolve_hints(labels, hints), strict=True)
+        if hint == "TEXT"
+    )
 
 
 # ============================================================================
@@ -156,6 +187,18 @@ class CSVHandler(FormatHandler):
         else:
             encoding = self._detect_encoding(source.path, options.encoding)
             delimiter = self._detect_delimiter(source.path, encoding, options.skip_rows)
+        if options.skip_rows and delimiter == "\x00":
+            # A long preamble can fill the entire dialect sample. Retry at
+            # the requested offset before assuming a single-column export.
+            with source.open_binary() as stream:
+                reader = codecs.getreader(encoding)(stream, "ignore")
+                for _ in range(options.skip_rows):
+                    while (line := reader.readline(8192)) and not line.endswith(("\r", "\n")):
+                        continue
+                    if not line:
+                        break
+                if remaining := reader.read(8192):
+                    delimiter = self._detect_delimiter_from_text(remaining)
 
         # Rewind for each pass. Let pandas decode buffered chunks rather than
         # holding both a full decoded string and a StringIO copy of the CSV.
@@ -201,9 +244,13 @@ class CSVHandler(FormatHandler):
         delimiter: str,
     ) -> pd.DataFrame:
         skip_rows = options.skip_rows
-        if options.auto_detect_header and skip_rows == 0:
+        detect_header = options.auto_detect_header and skip_rows == 0
+        sample = ""
+        if detect_header or (options.csv_text_columns and options.header_rows == 1):
             with source.open_backend() as backend:
-                skip_rows = self._detector.detect_skip_rows(backend, encoding, delimiter)
+                sample = self._detector.read_sample(backend, encoding)
+        if detect_header:
+            skip_rows = self._detector.detect_skip_rows_from_text(sample, delimiter)
 
         # pandas does not support nrows and skipfooter in the same call.
         limit = None if options.skip_footer else options.max_rows
@@ -221,7 +268,20 @@ class CSVHandler(FormatHandler):
         ):
             dtype = str
         elif options.csv_text_columns:
-            dtype = dict.fromkeys(options.csv_text_columns, str)
+            labels = _sample_header(sample, delimiter, skip_rows)
+            if labels is None:
+                # Let pandas assign names to empty or duplicate fields, and
+                # handle headers that extend beyond the bounded sample.
+                with source.open_backend() as backend:
+                    labels = pd.read_csv(
+                        backend,
+                        encoding=encoding,
+                        delimiter=delimiter,
+                        skiprows=skip_rows,
+                        nrows=0,
+                        engine="python" if options.skip_footer else "c",
+                    ).columns.tolist()
+            dtype = dict.fromkeys(csv_text_targets(labels, options), str)
 
         names = None
         if options._raw_csv:
@@ -349,7 +409,11 @@ class CSVHandler(FormatHandler):
         # A report banner can have no delimiters even when the records
         # beneath it have a consistent width. Sniff the actual table.
         lines = sample.splitlines()
-        if 0 < skip_rows < len(lines):
+        if skip_rows and skip_rows >= len(lines):
+            # The dialect sample contains only skipped records. Request a
+            # probe at the actual table, regardless of banner punctuation.
+            return "\x00"
+        if skip_rows:
             lines = lines[skip_rows:]
         sample = "\n".join(lines).lstrip("\ufeff")
         if not sample:

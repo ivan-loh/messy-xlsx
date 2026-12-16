@@ -78,7 +78,13 @@ class MessyTable:
                     break
 
         config = resolve_table_config(base_config, structure, table)
-        return workbook._parse_sheet(self._sheet.name, config)
+        # Keep the detected convention as a fallback. The table's own columns
+        # may use different separators, even on a single sheet.
+        return workbook._parse_sheet(
+            self._sheet.name,
+            config,
+            detected_locale=structure.detected_locale if base_config.auto_detect else None,
+        )
 
 
 # ============================================================================

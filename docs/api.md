@@ -98,6 +98,12 @@ and one column. A sheet with only column labels has no data rows.
 `min_cols=2` restores the earlier width threshold. Leading blank rows
 contribute to the source offset even beyond the header scan window.
 
+`read_all_sheets()` and `MultiSheetOptions` accept the same
+[type hints](configuration.md#identifiers-and-type-hints) as `read_excel()`.
+For example, `read_all_sheets("orders.xlsx", type_hints={"order_id": "TEXT"})`
+applies the hint on every selected sheet that has the column. Raw previews
+retain the original cells.
+
 Pivot detection considers headings, stacked measures and Excel pivot
 relationships. A pivot phrase in an ordinary detail cell alone does not
 exclude that sheet. To include summaries, pass `skip_pivots=False`.

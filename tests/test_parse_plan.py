@@ -365,6 +365,7 @@ def test_explicit_locale_overrides_detected_locale(
     effective = _compile_with_structure(config, structure)
 
     assert (effective.decimal_separator, effective.thousands_separator) == expected_separators
+    assert effective.infer_column_locale is (configured_locale is None)
 
 
 class _RecordingRegistry:
@@ -546,6 +547,8 @@ class _RecordingPipeline:
         preserve_linebreaks: bool = False,
         use_extended_missing_list: bool = False,
         preserve_types: bool = True,
+        *,
+        infer_column_locale: bool = False,
     ) -> None:
         self.init_options = {
             "decimal_separator": decimal_separator,
@@ -556,6 +559,7 @@ class _RecordingPipeline:
             "preserve_types": preserve_types,
         }
         self.semantic_hints: dict[str, str] | None = None
+        self.infer_column_locale = infer_column_locale
         self.skip_steps: list[str] | None = None
         type(self).instances.append(self)
 
@@ -650,6 +654,7 @@ def test_normalization_locale_separator_decisions(
         pipeline.init_options["decimal_separator"],
         pipeline.init_options["thousands_separator"],
     ) == expected_separators
+    assert pipeline.infer_column_locale is (structure is not None)
 
 
 @pytest.mark.parametrize(

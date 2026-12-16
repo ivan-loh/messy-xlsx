@@ -226,3 +226,19 @@ def test_standalone_workbook_releases_archive_between_bulk_operations(tabs, call
             assert not errors and list(results) == workbook.sheet_names
             assert calls["open"] == calls["close"] == count
     assert calls["open"] == calls["close"] == 3
+
+
+def test_views_apply_output_hints_only_to_normalized_data(tabs):
+    hints = {"item_code": "INTEGER", "start_date": "TEXT"}
+    options = MultiSheetOptions(sheets=["Report"], type_hints=hints)
+    with MultiSheetParser(tabs, options).open_views() as views:
+        (view,) = views
+    assert view.normalized["item_code"].tolist() == [7, 8]
+    assert view.normalized["start_date"].tolist() == ["2026-01-01", "2026-01-02"]
+    assert view.numbers_off["item_code"].tolist() == ["0007", "0008"]
+    assert view.raw["Item code"].dropna().tolist() == ["0007", "0008"]
+    assert view.raw["Raw"].iloc[0].tolist() == ["  A ", "NA"]
+    assert read_excel(tabs, "Report")["item_code"].tolist() == ["0007", "0008"]
+    pd.testing.assert_frame_equal(
+        view.normalized, read_all_sheets(tabs, type_hints=hints)["Report"]
+    )

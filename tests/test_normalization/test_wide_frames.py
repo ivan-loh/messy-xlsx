@@ -84,3 +84,70 @@ def test_wide_pipeline_matches_public_stages_with_skipped_steps(skip):
         expected = pipeline.type_coercion.normalize(expected)
     actual = pipeline.normalize(frame, semantic_hints={}, skip_steps=skip)
     pd.testing.assert_frame_equal(actual, expected)
+
+
+@pytest.mark.parametrize("dtype", ["string[python]", "string[pyarrow]", object])
+def test_identical_columns_can_have_different_identifier_rules(dtype):
+    labels = ["Batch Size"] * 32 + ["Batch ID"] * 33 + ["Paid", "Tracking Cost"]
+    frame = pd.DataFrame([["003"] * len(labels), ["15"] * len(labels)], columns=labels, dtype=dtype)
+    for hints in [None, {}]:
+        result = NormalizationPipeline().normalize(frame, semantic_hints=hints)
+        assert result.columns.tolist() == labels
+        assert result.iloc[0].tolist() == [3] * 32 + ["003"] * 33 + [3, 3]
+        assert result.iloc[1].tolist() == [15] * 32 + ["15"] * 33 + [15, 15]
+
+
+def test_wide_identical_columns_resolve_aliases_after_missing_columns_drop(monkeypatch):
+    labels = ["Detail"] * 75
+    source = pd.DataFrame([["NIL"] * 3 + ["001"] * 72], columns=pd.Index(labels, name="field"))
+    pipeline = NormalizationPipeline()
+    clean = pipeline.missing.normalize
+    convert = pipeline.numbers._normalize_frame
+    widths = []
+
+    def count_cleanup(frame):
+        widths.append(("cleanup", frame.shape[1]))
+        return clean(frame)
+
+    def count_conversion(frame, hints, weights):
+        widths.append(("conversion", frame.shape[1]))
+        return convert(frame, hints, weights)
+
+    monkeypatch.setattr(pipeline.missing, "normalize", count_cleanup)
+    monkeypatch.setattr(pipeline.numbers, "_normalize_frame", count_conversion)
+    result = pipeline.normalize(source, semantic_hints={"detail_2": "TEXT"})
+    # There are two distinct input runs. The first drops, and one hint
+    # splits the surviving run into numeric, text and numeric fields.
+    assert widths == [("cleanup", 2), ("conversion", 3)]
+    pd.testing.assert_index_equal(result.columns, source.columns[3:])
+    assert result.iloc[0].tolist() == [1, 1, "001"] + [1] * 69
+
+
+@pytest.mark.parametrize("width", [5, 74])
+@pytest.mark.parametrize("hint_position", [0, 2])
+def test_alias_keys_preserve_original_header_semantics(width, hint_position):
+    # The literal "Month" is a calendar component, while appending a suffix
+    # would incorrectly turn its integers into candidate Excel serial dates.
+    columns = pd.Index(["Month"] * width, name="field")
+    source = pd.DataFrame([["001"] * width, ["012"] * width], columns=columns)
+    alias = "month" if hint_position == 0 else f"month_{hint_position}"
+    result = NormalizationPipeline().normalize(source, semantic_hints={alias: "TEXT"})
+    pd.testing.assert_index_equal(result.columns, columns)
+    for row, value in enumerate(["001", "012"]):
+        expected = [int(value)] * width
+        expected[hint_position] = value
+        assert result.iloc[row].tolist() == expected
+
+
+def test_wide_equal_text_runs_stay_on_their_own_side_of_native_numbers():
+    text = pd.Series(["001", "002"])
+    qty = pd.Series([10, 20])
+    cost = pd.Series([2.25, 8.5])
+    source = pd.concat([qty, *([text] * 40), cost, *([text] * 40), qty], axis=1)
+    source.columns = ["Left", *(["Detail"] * 40), "Cost", *(["Detail"] * 40), "Right"]
+    result = NormalizationPipeline().normalize(source, semantic_hints={"detail_40": "TEXT"})
+    expected = pd.concat(
+        [qty, *([text.astype(int)] * 40), cost, text, *([text.astype(int)] * 39), qty], axis=1
+    )
+    expected.columns = source.columns
+    pd.testing.assert_frame_equal(result, expected, check_exact=True)

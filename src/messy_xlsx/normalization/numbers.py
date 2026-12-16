@@ -8,9 +8,12 @@ import re
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 
+from messy_xlsx.normalization._columns import identifier_column
 from messy_xlsx.normalization._sample import non_null_text, transform_strings
 from messy_xlsx.normalization.dates import DOTTED_DATE
+from messy_xlsx.normalization.whitespace import _OTHER_WS
 
 # ============================================================================
 # Config - Compiled patterns at module level for performance
@@ -27,6 +30,7 @@ DOT_DECIMAL_PATTERN = re.compile(r"\d\.\d{1,2}$")
 DOT_THOUSANDS_PATTERN = re.compile(r"\d\.\d{3}")
 COMMA_THOUSANDS_PATTERN = re.compile(r"\d,\d{3}")
 NUMERIC_CHARS_PATTERN = re.compile(r"[\d.,\s]+")
+_PADDED_INTEGER = f"[ {_OTHER_WS}]*0[0-9]+[ {_OTHER_WS}]*"
 
 
 # ============================================================================
@@ -41,10 +45,15 @@ class NumberNormalizer:
         self,
         decimal_separator: str | None = None,
         thousands_separator: str | None = None,
+        *,
+        infer_column_locale: bool = False,
     ):
         """Initialize normalizer."""
         self.decimal_separator = decimal_separator
         self.thousands_separator = thousands_separator
+        self._infer_column_locale = infer_column_locale or (
+            decimal_separator is None and thousands_separator is None
+        )
 
     def normalize(
         self,
@@ -73,7 +82,8 @@ class NumberNormalizer:
                     continue
 
             if self._looks_like_numbers(series):
-                converted = self._normalize_column(series, locale)
+                preserve_padding = col not in semantic_hints and identifier_column(str(col))
+                converted = self._normalize_column(series, locale, preserve_padding)
                 if converted is series:
                     continue
                 # Nullable or mixed integer data can be promoted to float64,
@@ -139,7 +149,9 @@ class NumberNormalizer:
         matches = sum(1 for val in sample if NUMBER_PATTERN.match(val.strip()))
         return matches > len(sample) * 0.5
 
-    def _normalize_column(self, series: pd.Series, locale: tuple[str, str | None]) -> pd.Series:
+    def _normalize_column(
+        self, series: pd.Series, locale: tuple[str, str | None], preserve_padding: bool = False
+    ) -> pd.Series:
         """
         Normalize numbers in a column using vectorized operations.
 
@@ -157,7 +169,9 @@ class NumberNormalizer:
             if already_numeric.any():
                 str_mask = ~already_numeric & series.notna()
                 if str_mask.any():
-                    str_part = self._normalize_string_series(series[str_mask], locale)
+                    str_part = self._normalize_string_series(
+                        series[str_mask], locale, preserve_padding
+                    )
                     # If string values couldn't be converted to numeric,
                     # the column is truly mixed — return original unchanged
                     if not pd.api.types.is_numeric_dtype(str_part):
@@ -168,18 +182,43 @@ class NumberNormalizer:
                 # All non-null values are already numeric
                 return pd.to_numeric(series, errors="coerce")
 
-        return transform_strings(series, lambda s: self._normalize_string_series(s, locale))
+        return transform_strings(
+            series, lambda s: self._normalize_string_series(s, locale, preserve_padding)
+        )
 
     def _normalize_string_series(
-        self, series: pd.Series, locale: tuple[str, str | None]
+        self, series: pd.Series, locale: tuple[str, str | None], preserve_padding: bool = False
     ) -> pd.Series:
         """Normalize a series of string values to numeric."""
         text = series.astype(str)
-        if text.str.contains(r"[^0-9+-]", na=False).any():
-            text = text.str.replace(_currency_pattern, "", regex=True).str.strip()
-            text = text.str.replace(" ", "", regex=False)
-            text = text.str.replace(r"^\(([^)]+)\)$", r"-\1", regex=True)
+        # Include possible padding in the existing scan for non-integer
+        # tokens. Check beyond the sample without rescanning ordinary IDs.
+        special = r"[^0-9+-]|^0[0-9]" if preserve_padding else r"[^0-9+-]"
+        if text.str.contains(special, na=False).any():
+            if preserve_padding and text.str.fullmatch(_PADDED_INTEGER, na=False).any():
+                return series
+            # A decimal or grouping mark alone needs no currency, whitespace
+            # or accounting rewrites. Avoid allocating those string buffers.
+            if text.str.contains(r"[^0-9+.,-]", na=False).any():
+                text = text.str.replace(_currency_pattern, "", regex=True).str.strip()
+                text = text.str.replace(" ", "", regex=False)
+                text = text.str.replace(r"^\(([^)]+)\)$", r"-\1", regex=True)
             text = self._normalize_separators(text, locale)
+        elif (
+            len(text) >= 512
+            and isinstance(text.dtype, pd.StringDtype)
+            and text.dtype.storage == "pyarrow"
+            and not text.hasnans
+        ):
+            # Plain integer text can stay in Arrow buffers. Keep pandas'
+            # existing handling for nulls, overflow and unsupported signs.
+            try:
+                integers = pa.array(text).cast(pa.int64())
+            except pa.ArrowInvalid:
+                pass
+            else:
+                # Arrow's view is read-only. Callers must be able to edit the result.
+                return pd.Series(integers, index=series.index, name=series.name, copy=True)
 
         result = pd.to_numeric(text, errors="coerce")
         if (result.isna() & series.notna()).any():
@@ -189,17 +228,21 @@ class NumberNormalizer:
 
     def _normalize_separators(self, text: pd.Series, locale: tuple[str, str | None]) -> pd.Series:
         decimal, thousands = locale
-        comma = text.str.contains(COMMA_DECIMAL_PATTERN.pattern, na=False)
-        has_comma = comma.any()
-        has_dot = text.str.contains(DOT_DECIMAL_PATTERN.pattern, na=False).any()
-        if has_comma and has_dot:
-            # Mixed locales in one column: replace each convention separately.
-            eu = text.str.replace(".", "", regex=False).str.replace(",", ".", regex=False)
-            return text.str.replace(",", "", regex=False).where(~comma, eu)
-
         # Unambiguous decimal evidence in this column takes precedence over
         # the workbook sample, but never over explicit separator settings.
-        if self.decimal_separator is None and self.thousands_separator is None:
+        if self._infer_column_locale:
+            comma = text.str.contains(COMMA_DECIMAL_PATTERN.pattern, na=False)
+            has_comma = comma.any()
+            dot = text.str.contains(DOT_DECIMAL_PATTERN.pattern, na=False)
+            has_dot = dot.any()
+            if has_comma and has_dot:
+                # Only override the fallback for tokens with clear decimal
+                # evidence. Never strip the dots from a date to make an integer.
+                if text.str.fullmatch(DOTTED_DATE.pattern, na=False).any():
+                    return text
+                use_comma = ~dot if decimal == "," else comma
+                eu = text.str.replace(".", "", regex=False).str.replace(",", ".", regex=False)
+                return text.str.replace(",", "", regex=False).where(~use_comma, eu)
             if has_comma:
                 decimal, thousands = ",", "."
             elif has_dot:

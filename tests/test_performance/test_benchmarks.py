@@ -145,3 +145,22 @@ def test_sheet_names_lookup(benchmark, xlsx_1000_rows):
             return wb.sheet_names
 
     assert benchmark.pedantic(get_names, rounds=5) == ["Orders", "配送"]
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("case", ["numbers", "plain", "padded", "repeated"])
+def test_identifier_normalization(benchmark, case):
+    """Time normalization independently of workbook decoding and fixture creation."""
+    from messy_xlsx.normalization import NumberNormalizer
+
+    n = 50_000
+    values = range(n) if case != "repeated" else [1, 2] * (n // 2)
+    source = pd.DataFrame({"ID": values})
+    if case != "numbers":
+        source["ID"] = source["ID"].astype(str)
+    if case == "padded":
+        source.iloc[-1, 0] = f"{n - 1:08d}"
+
+    expected = source.copy() if case == "padded" else pd.DataFrame({"ID": values})
+    result = benchmark.pedantic(NumberNormalizer().normalize, args=(source,), rounds=5)
+    pd.testing.assert_frame_equal(result, expected, check_exact=True)

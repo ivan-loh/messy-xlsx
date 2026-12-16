@@ -54,7 +54,7 @@ from messy_xlsx.workbook import MessyWorkbook
 # Package Metadata
 # ============================================================================
 
-__version__ = "0.12.0"
+__version__ = "0.13.0"
 
 __all__ = [
     "CellValue",

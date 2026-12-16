@@ -142,3 +142,21 @@ def test_whitespace_matches_unicode_split_and_is_idempotent(cells, dtype):
     pd.testing.assert_frame_equal(result, expected)
     pd.testing.assert_frame_equal(normalizer.normalize(result), expected)
     pd.testing.assert_frame_equal(frame, original)
+
+
+@settings(max_examples=20, deadline=None)
+@given(
+    name=st.sampled_from(["ID", "Stock Code", "Invoice No.", "ZIP", "itemId", "SKU", "ref"]),
+    width=st.integers(2, 24),
+    offset=st.sampled_from([0, 2, 50, 100, 2100]),
+    digit=st.integers(0, 9),
+)
+def test_a_padded_token_anywhere_preserves_the_column(name, width, offset, digit):
+    values = ["7"] * offset + [str(digit).zfill(width), "42"]
+    frame = pd.DataFrame({name: values, "Units": values})
+    pipeline = NormalizationPipeline()
+    result = pipeline.normalize(frame, semantic_hints={})
+    assert result[name].tolist() == values
+    assert result["Units"].tolist() == [int(v) for v in values]
+    numeric = pipeline.normalize(frame, semantic_hints={name: "INTEGER"})
+    assert numeric[name].tolist() == [int(v) for v in values]

@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-16
+
+### Added
+
+- Accept sanitized column names in `type_hints` and support hints in
+  `MultiSheetOptions` and `read_all_sheets()`. Literal headers take precedence.
+
+### Changed
+
+- Keep leading zeros in Excel text identifiers. To keep the previous numeric
+  conversion, use a hint such as `type_hints={"order_id": "INTEGER"}`. For CSV
+  and TSV, use `type_hints={"order_id": "TEXT"}` to preserve leading zeros.
+- Speed up conversion of large columns of integer text and processing of
+  repeated columns in wide worksheets.
+
+### Fixed
+
+- Allow decimal conventions to vary by column in automatically detected
+  worksheets and tables. Respect explicit locales and separators.
+- Keep numeric fields such as `Paid`, `Batch Size`, and `Tracking Cost` out of
+  identifier inference.
+- Resolve hints against the remaining headers after empty columns drop.
+  Preserve the original meaning of duplicate headers during date conversion.
+- Detect the delimiter after long skipped preambles in CSV and TSV files.
+
 ## [0.12.0] - 2026-12-15
 
 ### Added

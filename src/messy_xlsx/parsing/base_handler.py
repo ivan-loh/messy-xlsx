@@ -84,6 +84,7 @@ class ParseOptions:
     auto_detect_header: bool = False
     infer_csv_numbers: bool = True
     csv_text_columns: tuple[str, ...] = ()
+    _csv_hint_names: tuple[str, ...] = field(default=(), repr=False, kw_only=True)
     _csv_grouped_dots: bool = field(default=False, repr=False, kw_only=True)
     # A delimited workbook export in raw mode retains the original records,
     # including empty rows, duplicate labels and literal missing-value tokens.

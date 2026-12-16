@@ -171,14 +171,33 @@ single-cell access (`get_cell()`), not whole-DataFrame parsing.
 | `use_extended_missing_list` | `bool` | `False` | Also treats ambiguous markers such as `-`, `.`, and `?` as missing. Conservative markers such as `N/A`, `null`, and `missing` are always recognized. |
 | `preserve_types` | `bool` | `True` | Uses type-appropriate nulls (`None`, `NaN`, or `pd.NA`) during missing-value normalization. |
 | `ensure_type_consistency` | `bool` | `True` | Converts mixed object columns to a consistent string representation for Arrow/BigQuery compatibility. |
-| `type_hints` | `dict[str, str]` | `{}` | Overrides semantic inference by original column name. For CSV and TSV files, use a text hint such as `{"Account ID": "VARCHAR"}` to preserve leading zeros before numeric inference. Other common hints are `DECIMAL` and `TIMESTAMP`. |
+| `type_hints` | `dict[str, str]` | `{}` | Overrides inference by original header or sanitized column name. Common hints include `TEXT`, `INTEGER`, `DECIMAL`, and `TIMESTAMP`. |
 | `decimal_separator` | `str \| None` | `None` | Explicit decimal separator. |
 | `thousands_separator` | `str \| None` | `None` | Explicit thousands separator. |
 | `locale` | `str \| None` | `None` | Locale convention such as `"de_DE"` used to derive separators when neither separator is explicit. Use `"auto"` to leave separator detection to the number normalizer. |
 
 The individual normalization switches have an effect only while
-`normalize=True`. Explicit number separators take precedence over locale-derived
-ones.
+`normalize=True`. The reader uses decimal evidence in each column and falls
+back to the detected sheet convention for ambiguous values such as `1.234`.
+An explicit locale overrides detection. Explicit separators take precedence
+over locale settings.
+
+### Identifiers and type hints
+
+When an Excel text column ends in an identifier label such as `ID`, `Code`,
+`SKU`, `Number`, or `ZIP`, a padded digit string anywhere in the column
+keeps the identifiers as text. For example, `"001"` and `"12"` stay together
+as strings. Ordinary unpadded integers still convert to numbers. A numeric
+cell with the Excel display format `00000` keeps its stored number.
+
+- To request the previous numeric conversion, use `type_hints={"order_id": "INTEGER"}`.
+- For CSV and TSV, use `type_hints={"order_id": "TEXT"}` to preserve padding
+  before the CSV reader infers numbers. This also works for a custom Excel header.
+- Hints apply after empty columns drop and before column renames. Literal
+  headers take precedence over sanitized aliases. For example, if `Part Name`
+  and `Part-Name` both contain data, `part_name_1` addresses the second field.
+  If the first field is empty, the second becomes `part_name`.
+- Missing values such as `NIL` still follow the missing-value rules.
 
 ### Columns and row filters
 

@@ -194,3 +194,30 @@ def test_long_clean_labels_and_a_single_late_dirty_record(dtype):
         pd.testing.assert_frame_equal(result.iloc[:-1], clean)
         assert result["label"].iat[-1] == "Region 42"
         assert source["label"].iat[-1] == late
+
+
+@pytest.mark.parametrize("dtype", ["string[pyarrow]", "string[python]", object])
+@pytest.mark.parametrize(
+    "last",
+    ["-9223372036854775808", "9223372036854775807", "18446744073709551615", "+25", None],
+)
+def test_large_integer_text_stays_exact_and_editable(dtype, last):
+    values = [str(i) for i in range(2100)] + [last]
+    original = pd.DataFrame(
+        {"Qty": pd.array(values, dtype=dtype)},
+        index=pd.Index(range(len(values), 0, -1), name="record"),
+    )
+    expected = pd.DataFrame(
+        {"Qty": [int(v) if v is not None else None for v in values]}, index=original.index
+    )
+    result = NumberNormalizer().normalize(original)
+    pd.testing.assert_frame_equal(result, expected, check_exact=True)
+    result.iloc[0, 0] = 1
+    assert result.iloc[0, 0] == 1
+    assert original.iloc[0, 0] == "0"
+
+
+@pytest.mark.parametrize("token", ["92233720368547758080", "-9223372036854775809", "0xFF", "1-2"])
+def test_large_integer_text_with_an_invalid_or_oversized_token_stays_intact(token):
+    original = pd.DataFrame({"Qty": [str(i) for i in range(2100)] + [token]})
+    pd.testing.assert_frame_equal(NumberNormalizer().normalize(original), original)

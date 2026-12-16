@@ -109,3 +109,72 @@ def test_csv_writer_round_trip_with_text_hints(
     with MessyWorkbook(source, filename=filename, sheet_config=config) as book:
         result = book.to_dataframe()
     pd.testing.assert_frame_equal(result, pd.DataFrame(rows, columns=columns))
+
+
+@pytest.mark.parametrize("encoding", ["utf-8-sig", "utf-16"])
+@pytest.mark.parametrize("footer", [0, 1])
+def test_alias_after_preamble_and_quoted_header_needs_one_parse(monkeypatch, encoding, footer):
+    data = 'Report: export\r\n"Item,\nLabel",Qty\r\n001,2\r\n002,3\r\n'
+    if footer:
+        data += "Total,5\r\n"
+    source = io.BytesIO(data.encode(encoding))
+    source.seek(3)
+    parse = pd.read_csv
+    calls = []
+
+    def record(*args, **kwargs):
+        calls.append(kwargs.get("nrows"))
+        return parse(*args, **kwargs)
+
+    monkeypatch.setattr(pd, "read_csv", record)
+    with MessyWorkbook(source, filename="data.csv") as workbook:
+        frame = workbook.to_dataframe(
+            config=SheetConfig(type_hints={"item_label": "TEXT"}, skip_footer=footer)
+        )
+    assert frame.to_dict("list") == {"item_label": ["001", "002"], "qty": [2, 3]}
+    assert calls == [None]
+    assert source.tell() == 3 and not source.closed
+
+
+@pytest.mark.parametrize("banner", ["", "a" * 70000 + ",\n"], ids=["ordinary", "late-header"])
+def test_pandas_duplicate_csv_headers_keep_independent_aliases(banner):
+    source = io.BytesIO((banner + "Label,Label,Units\n001,002,003\n004,005,006\n").encode())
+    frame = read_excel(
+        source,
+        auto_detect=False,
+        skip_rows=int(bool(banner)),
+        type_hints={"label_1": "TEXT"},
+    )
+    assert frame.to_dict("list") == {"label": [1, 4], "label_1": ["002", "005"], "units": [3, 6]}
+
+
+@pytest.mark.parametrize("delimiter", ["\t", ";", "|"])
+def test_late_header_dialect_ignores_punctuation_in_skipped_banner(delimiter):
+    data = "Report," + "a" * 8200 + "\n"
+    data += f"Part Name{delimiter}Units\n001{delimiter}3\n004{delimiter}5\n"
+    frame = read_excel(
+        io.BytesIO(data.encode()), auto_detect=False, skip_rows=1, type_hints={"part_name": "TEXT"}
+    )
+    assert frame.to_dict("list") == {"part_name": ["001", "004"], "units": [3, 5]}
+
+
+@pytest.mark.parametrize(
+    "first,hint,expected",
+    [("Unit Price", "part_name", 1), ("Part Name", "qty", 1), ("Part Name", "part_name", 2)],
+)
+def test_csv_retries_only_when_dropping_a_column_moves_a_text_hint(
+    monkeypatch, first, hint, expected
+):
+    source = io.BytesIO(f"{first},Part-Name,Qty\n,001,3\n,002,4\n".encode())
+    parse = pd.read_csv
+    calls = []
+
+    def record(*args, **kwargs):
+        calls.append(kwargs.get("dtype"))
+        return parse(*args, **kwargs)
+
+    monkeypatch.setattr(pd, "read_csv", record)
+    result = read_excel(source, auto_detect=False, type_hints={hint: "TEXT"})
+    assert len(calls) == expected
+    assert result["qty"].tolist() == (["3", "4"] if hint == "qty" else [3, 4])
+    assert result["part_name"].tolist() == (["001", "002"] if hint == "part_name" else [1, 2])

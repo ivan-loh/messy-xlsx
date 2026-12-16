@@ -93,9 +93,15 @@ class ParsePlan:
     drop_conditions: tuple[tuple[Any, Any], ...]
     hidden_dimensions: HiddenDimensions | None = None
     max_rows: int | None = None
+    infer_column_locale: bool = False
 
     def to_parse_options(self) -> ParseOptions:
         """Return a fresh mutable projection for the existing handler API."""
+        text_columns = tuple(
+            name
+            for name, hint in self.type_hints
+            if any(token in hint.upper() for token in ("CHAR", "TEXT", "STRING"))
+        )
         return ParseOptions(
             skip_rows=self.skip_rows,
             header_rows=self.header_rows,
@@ -111,11 +117,8 @@ class ParsePlan:
             _csv_grouped_dots=self.normalize
             and self.thousands_separator == "."
             and "numbers" not in self.skip_normalization_steps,
-            csv_text_columns=tuple(
-                name
-                for name, hint in self.type_hints
-                if any(token in hint.upper() for token in ("CHAR", "TEXT", "STRING"))
-            ),
+            csv_text_columns=text_columns,
+            _csv_hint_names=tuple(name for name, _ in self.type_hints) if text_columns else (),
         )
 
 
@@ -131,6 +134,8 @@ def compile_parse_plan(
     config: SheetConfig,
     structure: StructureInfo | None,
     format_type: FormatType | str,
+    *,
+    detected_locale: str | None = None,
 ) -> ParsePlan:
     """Compile configuration and optional structure evidence without mutation or I/O."""
     use_structure = requires_structure_analysis(config, format_type)
@@ -145,12 +150,10 @@ def compile_parse_plan(
     merge_strategy = config.merge_strategy
     ignore_hidden = not config.include_hidden
     hidden_dimensions = None
-    locale = config.locale
-
     if active_structure is not None:
         skip_rows, header_rows = _resolve_header_rows(config, active_structure)
         skip_footer = _resolve_skip_footer(config, active_structure)
-        locale = config.locale or active_structure.detected_locale
+        detected_locale = active_structure.detected_locale
 
         if not active_structure.merged_ranges:
             merge_strategy = "skip"
@@ -162,7 +165,9 @@ def compile_parse_plan(
                 tuple(active_structure.hidden_columns),
             )
 
-    decimal_separator, thousands_separator = _resolve_separators(config, locale)
+    decimal_separator, thousands_separator = _resolve_separators(
+        config, config.locale or detected_locale
+    )
 
     skipped_steps: list[str] = []
     if not config.normalize_whitespace:
@@ -187,6 +192,10 @@ def compile_parse_plan(
         normalize=config.normalize,
         decimal_separator=decimal_separator,
         thousands_separator=thousands_separator,
+        infer_column_locale=bool(detected_locale)
+        and not config.locale
+        and config.decimal_separator is None
+        and config.thousands_separator is None,
         use_extended_missing_list=config.use_extended_missing_list,
         preserve_types=config.preserve_types,
         type_hints=tuple(config.type_hints.items()),
@@ -244,9 +253,6 @@ def resolve_table_config(
         skip_rows=0,
         header_rows=headers,
         header_detection_mode=HeaderDetectionMode.MANUAL,
-        # The range and headers are final. Reuse the detected locale without
-        # rescanning this sheet for every table in a stream.
-        locale=config.locale or (structure.detected_locale if config.auto_detect else None),
         auto_detect=False,
     )
 

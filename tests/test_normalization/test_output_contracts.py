@@ -9,7 +9,14 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from messy_xlsx import MessyWorkbook, SheetConfig, read_excel
+from messy_xlsx import (
+    MessyWorkbook,
+    MultiSheetParser,
+    SheetConfig,
+    read_all_sheets,
+    read_excel,
+    read_excel_tables,
+)
 
 pytestmark = pytest.mark.contract
 
@@ -164,3 +171,159 @@ def test_per_read_hints_can_swap_identical_columns_without_leaking(literal_workb
             pd.testing.assert_frame_equal(book.to_dataframe(), original)
             pd.testing.assert_frame_equal(book.to_dataframe(config=swapped), alternate)
             pd.testing.assert_frame_equal(book.to_dataframe(), original)
+
+
+@pytest.mark.parametrize("sanitize", [True, False])
+def test_text_hints_match_output_names_before_number_and_date_parsing(literal_workbook, sanitize):
+    rows = [
+        ["Part Name", "Part-Name", "Ship Date", "Units"],
+        ["001", "002", "2024-01-31", "004"],
+        ["012", "013", "2024-02-29", "005"],
+    ]
+    hints = {"part_name_1": "VARCHAR(12)", "ship_date": "TEXT"}
+    for source in _exports(literal_workbook, rows):
+        frame = read_excel(
+            source, auto_detect=False, type_hints=hints, sanitize_column_names=sanitize
+        )
+        assert frame.columns.tolist() == (
+            ["part_name", "part_name_1", "ship_date", "units"] if sanitize else rows[0]
+        )
+        assert frame.values.tolist() == [[1, "002", "2024-01-31", 4], [12, "013", "2024-02-29", 5]]
+    assert hints == {"part_name_1": "VARCHAR(12)", "ship_date": "TEXT"}
+
+
+def test_literal_header_owns_its_hint_even_when_an_alias_collides(literal_workbook):
+    rows = [
+        ["Unit Value", "unit_value", "Item ID"],
+        ["001", "002", "003"],
+        ["004", "005", "006"],
+    ]
+    hints = {"unit_value": "TEXT", "item_id": "TEXT", "Item ID": "INTEGER"}
+    for source in _exports(literal_workbook, rows):
+        frame = read_excel(source, auto_detect=False, type_hints=hints)
+        assert frame.to_dict("list") == {
+            "unit_value": [1, 4],
+            "unit_value_1": ["002", "005"],
+            "item_id": [3, 6],
+        }
+
+
+def test_duplicate_original_headers_allow_individual_hints(literal_workbook):
+    rows = [["Detail", "Unused", "Detail"], ["001", None, "002"], ["003", None, "004"]]
+    source = literal_workbook(rows)
+    with MessyWorkbook(source) as book:
+        for sanitize in [False, True]:
+            options = SheetConfig(
+                auto_detect=False, type_hints={"detail_1": "TEXT"}, sanitize_column_names=sanitize
+            )
+            result = book.to_dataframe(config=options)
+            assert result.columns.tolist() == (
+                ["detail", "detail_1"] if sanitize else ["Detail", "Detail"]
+            )
+            assert result.values.tolist() == [[1, "002"], [3, "004"]]
+        both = book.to_dataframe(
+            config=SheetConfig(auto_detect=False, type_hints={"Detail": "TEXT"})
+        )
+        assert both.values.tolist() == [["001", "002"], ["003", "004"]]
+
+
+@pytest.mark.parametrize("dominant", ["1,234.56", "1.234,56"])
+def test_column_decimals_override_automatic_sheet_locale_across_readers(
+    literal_workbook, tmp_path, dominant
+):
+    rows = [["Record ID", "Major", "US", "Euro", "Fraction", "Mixed"]]
+    for i in range(1, 7):
+        rows.append(
+            [
+                f"{i:03d}",
+                dominant,
+                f"{i},234.56",
+                f"{i}.234,56",
+                f"{i},2",
+                f"{i}.5" if i % 2 else f"{i},5",
+            ]
+        )
+    path = tmp_path / "mixed.xlsx"
+    path.write_bytes(literal_workbook(rows).getvalue())
+    numbers = [1000 * n + 234.56 for n in range(1, 7)]
+    expected = pd.DataFrame(
+        {
+            "record_id": [f"{n:03d}" for n in range(1, 7)],
+            "major": [1234.56] * 6,
+            "us": numbers,
+            "euro": numbers,
+            "fraction": [n + 0.2 for n in range(1, 7)],
+            "mixed": [n + 0.5 for n in range(1, 7)],
+        }
+    )
+    with MultiSheetParser(path).open_views() as views:
+        (view,) = views
+    (table,) = read_excel_tables(path)
+    for frame in [read_excel(path), read_all_sheets(path)["Sheet"], view.normalized, table]:
+        pd.testing.assert_frame_equal(frame, expected, check_exact=True)
+
+
+@pytest.mark.parametrize(
+    "overrides", [{"locale": "de_DE"}, {"decimal_separator": ",", "thousands_separator": "."}]
+)
+def test_explicit_separators_override_even_mixed_column_evidence(literal_workbook, overrides):
+    rows = [["Label", "Mixed", "Plain"], ["A", "1,25", "1.50"], ["B", "2.35", "3.25"]]
+    config = SheetConfig(**overrides)
+    with MessyWorkbook(literal_workbook(rows)) as book:
+        (table,) = book.get_sheet("Sheet").tables
+        for frame in [book.to_dataframe(config=config), table.to_dataframe(config=config)]:
+            assert frame["mixed"].tolist() == [1.25, 235]
+            assert frame["plain"].tolist() == [150, 325]
+
+
+def test_ambiguous_grouping_uses_sheet_convention_in_tables(literal_workbook):
+    rows = [["Label", "Amount", "Grouped"], ["A", "1.234,56", "1.234"], ["B", "9,75", "9.000"]]
+    source = literal_workbook(rows)
+    (table,) = read_excel_tables(source)
+    for frame in [read_excel(source), table]:
+        assert frame["grouped"].tolist() == [1234, 9000]
+        assert frame["amount"].tolist() == [1234.56, 9.75]
+
+
+@pytest.mark.parametrize("blank", [None, "  NIL  "])
+@pytest.mark.parametrize("dropped", ["Part Name", "part_name"])
+@pytest.mark.parametrize("alias", ["part_name", "part_name_1"])
+def test_sanitized_hints_follow_surviving_columns(literal_workbook, blank, dropped, alias):
+    rows = [
+        [dropped, "Part-Name", "Part.Name", "Qty"],
+        [blank, "002", "004", "05"],
+        [blank, "003", "006", "07"],
+    ]
+    expected = {
+        "part_name": ["002", "003"] if alias == "part_name" else [2, 3],
+        "part_name_1": ["004", "006"] if alias == "part_name_1" else [4, 6],
+        "qty": [5, 7],
+    }
+    for source in _exports(literal_workbook, rows):
+        result = read_excel(source, auto_detect=False, type_hints={alias: "TEXT"})
+        assert result.to_dict("list") == expected
+
+
+@pytest.mark.parametrize("label", ["Zipcode", "postalcode", "Item ID"])
+@pytest.mark.parametrize("padding", ["\u00a0", "\u2009", "\u3000"])
+def test_preserve_padded_identifiers_with_unicode_spaces(literal_workbook, label, padding):
+    padded = f"{padding}001{padding}"
+    source = literal_workbook([[label, "Qty"], [padded, "03"], ["2", "04"]])
+    for clean in (False, True):
+        result = read_excel(source, auto_detect=False, normalize_whitespace=clean)
+        assert result.iloc[:, 0].tolist() == ["001" if clean else padded, "2"]
+        assert result["qty"].tolist() == [3, 4]
+
+
+@pytest.mark.parametrize(
+    "amount, ambiguous, expected",
+    [("1.234,56", "3.456", 3456), ("1,234.56", "3.456", 3.456)],
+)
+def test_mixed_column_uses_sheet_fallback_for_ambiguous_tokens(
+    literal_workbook, amount, ambiguous, expected
+):
+    rows = [["Amount", "Mixed"], [amount, "1.234,56"], [amount, "2.34"], [amount, ambiguous]]
+    source = literal_workbook(rows)
+    (table,) = read_excel_tables(source)
+    for frame in [read_excel(source), table]:
+        assert frame["mixed"].tolist() == [1234.56, 2.34, expected]
