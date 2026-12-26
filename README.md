@@ -244,12 +244,22 @@ make ci
 # Run benchmarks
 make benchmark
 
-# Serve documentation locally
+# Run starter-harness checks
+make harness
+
+# Serve documentation locally (requires: pip install -e ".[docs]")
 make docs
 ```
 
-See the [testing guide](tests/README.md) for generated cases, corpus checks
+See the [testing guide](https://github.com/ivan-loh/messy-xlsx/blob/main/tests/README.md) for generated cases, corpus checks
 and instructions for reproducing a failure.
+
+## Engineering & Governance Docs
+
+- [AGENTS.md](https://github.com/ivan-loh/messy-xlsx/blob/main/AGENTS.md) — Canonical agent control plane, daily commands, and working rules
+- [docs/INDEX.md](https://github.com/ivan-loh/messy-xlsx/blob/main/docs/INDEX.md) — Full catalog of architecture, development, testing, security, and risk docs
+- [CONTRIBUTING.md](https://github.com/ivan-loh/messy-xlsx/blob/main/CONTRIBUTING.md) — PR workflow and review norms
+- [SECURITY.md](https://github.com/ivan-loh/messy-xlsx/blob/main/SECURITY.md) — Vulnerability reporting policy
 
 ## License
 

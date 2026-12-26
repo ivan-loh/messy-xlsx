@@ -14,6 +14,8 @@
         - get_cell_by_ref
         - sheet_names
         - format_type
+        - file_path
+        - source
         - close
 
 ## Sheet and table access

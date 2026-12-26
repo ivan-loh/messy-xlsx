@@ -60,7 +60,7 @@ configuration is reused to read a detected table.
 | Parameter | Type | Default | Behavior |
 |---|---|---:|---|
 | `skip_rows` | `int` | `0` | Rows before the header to discard. Must be non-negative. |
-| `header_rows` | `int` | `1` | Rows used to build column names. `0` starts with positional integer columns (the default sanitizer turns these into `col_0`, `col_1`, and so on); values greater than one join header levels with `_`. |
+| `header_rows` | `int` | `1` | Rows used to build column names. `0` generates `col_0`, `col_1`, and so on; values greater than one join header levels with `__` (collapsed to `_` when `sanitize_column_names=True`). In `"smart"`/`"auto"` mode with `skip_rows=0`, a detected single-row header overrides `header_rows`; use `header_detection_mode="manual"` or `auto_detect=False` to enforce multi-row or zero headers. |
 | `skip_footer` | `int` | `0` | Rows to discard from the bottom. Must be non-negative. An explicit value takes precedence over a detected footer. |
 | `cell_range` | `str \| None` | `None` | Current-sheet A1 range such as `"A1:F100"`. Range parsing is supported for OOXML workbooks (`.xlsx`/`.xlsm`), not CSV or legacy `.xls`. |
 
@@ -88,7 +88,7 @@ large rectangle even when most cells are blank. Use a bounded `cell_range` with
 | `header_confidence_threshold` | `float` | `0.7` | Minimum accepted OOXML header confidence, inclusive from `0.0` through `1.0`. |
 | `header_fallback` | `HeaderFallback \| str` | `"first_row"` | Action when `"auto"` mode has no sufficiently confident OOXML header. |
 | `header_patterns` | `list[str] \| None` | `None` | Additional regular expressions used as evidence by OOXML header analysis. Matching is case-insensitive. |
-| `multi_row_headers` | `bool` | `False` | Compatibility field. Use `header_rows` to set a row count, or let detection determine the count. |
+| `multi_row_headers` | `bool` | `False` | Unused compatibility field. Use `header_rows` with `header_detection_mode="manual"` (or `auto_detect=False`) for multi-row headers. |
 
 OOXML header modes behave as follows:
 
@@ -144,7 +144,7 @@ cell metadata remains an error. Recovery leaves the input unchanged.
 | Strategy | Behavior |
 |---|---|
 | `"fill"` | Copies the top-left value into every cell in the merged range. |
-| `"skip"` | Leaves the worksheet's native values unchanged (non-anchor merged cells are normally empty) and enables the fastest safe reader where possible. |
+| `"skip"` | Leaves the worksheet's native values unchanged (non-anchor merged cells are normally empty unless stale non-anchor values exist in XML). |
 | `"first_only"` | Keeps only the top-left value and clears the other cells in the range. |
 
 ### Formula cells in DataFrames

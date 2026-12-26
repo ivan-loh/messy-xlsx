@@ -128,7 +128,9 @@ from messy_xlsx import MultiSheetParser, read_all_sheets
 parser = MultiSheetParser("data.xlsx")
 for sheet in parser.analyze_sheets():
     if sheet.skip_reason is None:
-        raw = parser.read_raw_sheet(sheet.name, header_row=sheet.header_row)
+        raw = parser.read_raw_sheet(
+            sheet.name, header_row=sheet.header_row, header_rows=sheet.header_rows
+        )
         print(sheet.name, raw.head())
 
 # Only analyze and parse the requested sheet. Leave text numbers as text.

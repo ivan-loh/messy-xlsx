@@ -1,0 +1,15 @@
+# Uncomment once GitHub Rulesets / Branch Protection requires Code Owner review.
+# GitHub uses LAST-MATCH-WINS precedence: keep '*' first and protected paths below.
+
+# Default fallback reviewer
+# * @ivan-loh
+
+# High-authority governance, CI, harness sensor, agent instructions, and security policy (HITL gate)
+# /.github/ @ivan-loh
+# /scripts/check-harness.sh @ivan-loh
+# AGENTS.md @ivan-loh
+# CLAUDE.md @ivan-loh
+# /SECURITY.md @ivan-loh
+# /docs/SECURITY.md @ivan-loh
+# /pyproject.toml @ivan-loh
+# /hatch_build.py @ivan-loh

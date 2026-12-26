@@ -3,6 +3,7 @@ site_description: Parse messy Excel files to clean pandas DataFrames
 site_url: https://ivan-loh.github.io/messy-xlsx/
 repo_url: https://github.com/ivan-loh/messy-xlsx
 repo_name: ivan-loh/messy-xlsx
+docs_dir: docs/site
 
 theme:
   name: material

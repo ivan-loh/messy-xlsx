@@ -4,6 +4,50 @@
 **/*CONFIDENTIAL*
 **/*DO_NOT_COMMIT*
 
+# Environment and secret files (commit sanitized templates only)
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+.dev.vars
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+id_rsa
+id_ed25519
+id_ecdsa
+credentials.json
+service-account*.json
+
+# OS and editor artifacts
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Local agent overrides and worktrees
+/.worktrees/
+.claude/worktrees/
+AGENTS.override.md
+AGENTS.local.md
+CLAUDE.local.md
+GEMINI.local.md
+**/.claude/settings.local.json
+
+# Logs and temporary files
+*.log
+/tmp/
+*.tmp
+
 # Python
 __pycache__/
 *.py[cod]
@@ -32,18 +76,15 @@ venv/
 ENV/
 env/
 
-# IDEs
-.vscode/
-.idea/
-*.swp
-*.swo
-*~
-
-# Testing
+# Testing & benchmarks
 .pytest_cache/
 .hypothesis/
 .coverage
 htmlcov/
+.benchmarks/
+
+# Docs build
+/site/
 
 # MyPy
 .mypy_cache/
