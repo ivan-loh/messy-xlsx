@@ -12,19 +12,16 @@ import subprocess
 import sys
 import tempfile
 import warnings
-from io import BytesIO
 from pathlib import Path
-from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
+from zipfile import ZipFile
 
 import openpyxl
 import pandas as pd
 import pytest
-from defusedxml import ElementTree
 
 ROOT = Path(__file__).resolve().parents[1]
-TAG = "v0.11.0"
-WHEEL_SHA256 = "318abc98cdc51ed0ec54b98960fa9589f01af8e10eb2d461f8595df9759ecbd4"
-pytestmark = pytest.mark.contract
+TAG = "v0.13.0"
+WHEEL_SHA256 = "a9e3571c406c1fc33d79ad0db2ee2bd48740a190510a38cb32b5b92ecaec2496"
 
 
 def _digest(data):
@@ -188,66 +185,181 @@ def _changes(reference, candidate):
                 yield f"case {i}, {call}, changed {', '.join(keys[:6])}"
 
 
-def _restored_reference(package, path):
-    """Read a disposable copy with only its malformed content types replaced."""
-    manifest = "[Content_Types].xml"
-    restored = path.with_name(f"restored-{path.name}")
-    try:
-        with ZipFile(path) as source:
-            parts = source.namelist()
-            if len(parts) != len(set(parts)):
-                return None
-            try:
-                ElementTree.fromstring(source.read(manifest))
-            except ElementTree.ParseError:
-                pass
-            else:
-                return None
-            workbook = ElementTree.fromstring(source.read("xl/workbook.xml"))
-            sheets = workbook.findall("./{*}sheets/{*}sheet")
-            if not sheets:
-                return None
-            template = openpyxl.Workbook()
-            for _ in sheets[1:]:
-                template.create_sheet()
-            stream = BytesIO()
-            template.save(stream)
-            template.close()
-            with ZipFile(stream) as clean, ZipFile(restored, "w", ZIP_DEFLATED) as target:
-                for part in parts:
-                    target.writestr(part, (clean if part == manifest else source).read(part))
-    except (BadZipFile, KeyError, ElementTree.ParseError):
+def _extract_changed_columns(old_frame, new_frame, prefix=""):
+    """Return changed column positions if ONLY column values and dtypes differ."""
+    if not isinstance(old_frame, dict) or not isinstance(new_frame, dict):
+        return None
+    if "error" in old_frame or "error" in new_frame:
         return None
 
-    inputs = restored.with_suffix(".json")
-    inputs.write_text(json.dumps([restored.name]))
-    result = _run(package, inputs, restored.with_suffix(".out"))
-    if "v" + result["version"] != TAG:
-        raise ValueError("Restored reference version mismatch")
-    (case,) = result["cases"]
-    return case
+    changed_keys = [
+        k for k in old_frame.keys() | new_frame.keys() if old_frame.get(k) != new_frame.get(k)
+    ]
+    if not changed_keys:
+        return []
+
+    dtypes_key = f"{prefix}dtypes"
+    old_dtypes = old_frame.get(dtypes_key)
+    new_dtypes = new_frame.get(dtypes_key)
+    if not isinstance(old_dtypes, list) or not isinstance(new_dtypes, list):
+        return None
+    if len(old_dtypes) != len(new_dtypes):
+        return None
+
+    cols = []
+    for key in changed_keys:
+        if key == dtypes_key:
+            continue
+        col_prefix = f"{prefix}column "
+        if not key.startswith(col_prefix):
+            return None
+        try:
+            pos = int(key.removeprefix(col_prefix))
+        except ValueError:
+            return None
+        if old_dtypes[pos] == new_dtypes[pos]:
+            return None
+        cols.append((pos, old_dtypes[pos], new_dtypes[pos]))
+    return cols if cols else None
 
 
-def _compare_cases(package, paths, reference, candidate):
-    """Accept a recovered table only with independent evidence for the entire result."""
+def _verify_date_normalization_column(raw_col, norm_col, col_name, old_dtype, new_dtype):
+    """Independently prove a column change is one of the verified date-normalization bug fixes."""
+    from messy_xlsx.normalization.dates import _UNHINTED_EXCEL_DATE_MIN, is_date_column_name
+
+    is_date_name = is_date_column_name(col_name)
+    # Fix 1: v0.13.0 falsely converted non-date integer columns (e.g. days_outstanding)
+    # into 1900s Excel serial dates; the checkout preserves the exact raw integers.
+    if old_dtype.startswith("datetime64") and new_dtype in ("int64", "Int64", "float64"):
+        if is_date_name:
+            return False
+        raw_non_null = raw_col.dropna()
+        norm_non_null = norm_col.dropna()
+        if len(raw_non_null) != len(norm_non_null) or raw_non_null.empty:
+            return False
+        raw_num = pd.to_numeric(raw_non_null, errors="coerce")
+        if raw_num.isna().any() or not (raw_num < _UNHINTED_EXCEL_DATE_MIN).all():
+            return False
+        return bool((raw_num.to_numpy() == norm_non_null.to_numpy()).all())
+
+    # Fix 2: v0.13.0 failed to parse named datetime columns (e.g. entered_stage_datetime)
+    # leaving them as raw strings; the checkout parses every non-null value to datetime64.
+    if old_dtype in ("str", "object", "string") and new_dtype.startswith("datetime64"):
+        if not is_date_name:
+            return False
+        raw_non_null = raw_col.dropna()
+        norm_non_null = norm_col.dropna()
+        if len(raw_non_null) != len(norm_non_null) or raw_non_null.empty:
+            return False
+        reparsed = pd.to_datetime(raw_non_null, errors="coerce")
+        if reparsed.isna().any():
+            return False
+        return bool((reparsed.to_numpy() == norm_non_null.to_numpy()).all())
+
+    return False
+
+
+def _verify_case_date_fixes(path, old_case, new_case):
+    """Accept only independently proven date-normalization fixes on normalized DataFrame calls."""
+    import messy_xlsx as current_api
+
+    changed_calls = [
+        k for k in old_case.keys() | new_case.keys() if old_case.get(k) != new_case.get(k)
+    ]
+    if not changed_calls:
+        return False
+
+    # Metadata, structure, formula cache, selection, and raw preview calls must never drift.
+    if not all(c == "bulk" or c.startswith(("direct ", "tables ")) for c in changed_calls):
+        return False
+
+    with current_api.MessyWorkbook(path) as wb:
+        sheet_names = wb.sheet_names
+        raw_cache = {}
+        norm_cache = {}
+
+        def _frames_for(sheet_name):
+            if sheet_name not in raw_cache:
+                raw_cache[sheet_name] = wb.to_dataframe(
+                    sheet_name, config=current_api.SheetConfig(normalize=False)
+                )
+                norm_cache[sheet_name] = wb.to_dataframe(sheet_name)
+            return raw_cache[sheet_name], norm_cache[sheet_name]
+
+        for call in changed_calls:
+            old_val, new_val = old_case.get(call), new_case.get(call)
+            if call.startswith("direct "):
+                idx = int(call.split()[1])
+                cols = _extract_changed_columns(old_val, new_val)
+                if not cols:
+                    return False
+                raw_df, norm_df = _frames_for(sheet_names[idx])
+                for pos, old_dt, new_dt in cols:
+                    if not _verify_date_normalization_column(
+                        raw_df.iloc[:, pos],
+                        norm_df.iloc[:, pos],
+                        str(norm_df.columns[pos]),
+                        old_dt,
+                        new_dt,
+                    ):
+                        return False
+            else:
+                # Mapping calls ("bulk" or "tables N"): validate every changed sub-frame ("sheet K ...")
+                if not isinstance(old_val, dict) or not isinstance(new_val, dict):
+                    return False
+                if old_val.get("order") != new_val.get("order"):
+                    return False
+                changed_subkeys = [
+                    k for k in old_val.keys() | new_val.keys() if old_val.get(k) != new_val.get(k)
+                ]
+                sheet_indices = set()
+                for key in changed_subkeys:
+                    parts = key.split()
+                    if len(parts) < 3 or parts[0] != "sheet":
+                        return False
+                    sheet_indices.add(int(parts[1]))
+                if call == "bulk":
+                    bulk_frames = list(current_api.read_all_sheets(path).items())
+                else:
+                    tab_idx = int(call.split()[1])
+                    bulk_frames = [
+                        (sheet_names[tab_idx], frame)
+                        for frame in current_api.read_excel_tables(path, sheet_names[tab_idx])
+                    ]
+                for sub_i in sheet_indices:
+                    prefix = f"sheet {sub_i} "
+                    sub_old = {k: v for k, v in old_val.items() if k.startswith(prefix)}
+                    sub_new = {k: v for k, v in new_val.items() if k.startswith(prefix)}
+                    cols = _extract_changed_columns(sub_old, sub_new, prefix=prefix)
+                    if not cols:
+                        return False
+                    sheet_name, norm_df = bulk_frames[sub_i]
+                    raw_df, _ = _frames_for(sheet_name)
+                    if len(raw_df) != len(norm_df) or list(raw_df.columns) != list(norm_df.columns):
+                        return False
+                    for pos, old_dt, new_dt in cols:
+                        if not _verify_date_normalization_column(
+                            raw_df.iloc[:, pos],
+                            norm_df.iloc[:, pos],
+                            str(norm_df.columns[pos]),
+                            old_dt,
+                            new_dt,
+                        ):
+                            return False
+    return True
+
+
+def _compare_cases(paths, reference, candidate):
+    """Accept an intentional improvement only with independent raw-cell proof."""
     expected = []
-    recoveries = 0
+    verified_fixes = 0
     for path, old, new in zip(paths, reference, candidate, strict=True):
-        changed = [key for key in old.keys() | new.keys() if old.get(key) != new.get(key)]
-        if (
-            changed
-            and all(
-                call.startswith("tables ")
-                and old.get(call) == {"error": "FormatError"}
-                and any(k.endswith(" shape") and all(v) for k, v in new.get(call, {}).items())
-                for call in changed
-            )
-            and (restored := _restored_reference(package, path)) == new
-        ):
-            recoveries += len(changed)
-            old = restored
+        if old != new and path is not None and _verify_case_date_fixes(path, old, new):
+            changed = sum(1 for k in old.keys() | new.keys() if old.get(k) != new.get(k))
+            verified_fixes += changed
+            old = new
         expected.append(old)
-    return list(_changes(expected, candidate)), recoveries
+    return list(_changes(expected, candidate)), verified_fixes
 
 
 def _fixtures(folder):
@@ -283,13 +395,13 @@ def compare(wheel):
         if not any("shape" in case.get("direct 0", {}) for case in baseline["cases"]):
             raise ValueError("The reference reader returned no usable first sheets")
         current = _run(ROOT / "src", inputs, folder / "checkout.json")
-        changes, recoveries = _compare_cases(
-            package, (folder / name for name in cases), baseline["cases"], current["cases"]
+        changes, verified_fixes = _compare_cases(
+            [folder / name for name in cases], baseline["cases"], current["cases"]
         )
     checks = sum(map(len, baseline["cases"]))
     print(
         f"{len(cases)} tracked workbooks, {checks} calls against {TAG}, "
-        f"{recoveries} verified table recoveries, {len(changes)} unexpected differences"
+        f"{verified_fixes} verified date-normalization fixes, {len(changes)} unexpected differences"
     )
     if changes:
         raise SystemExit("\n".join(changes[:15]))
@@ -337,62 +449,43 @@ def test_reference_wheel_is_verified_before_import(tmp_path):
         _reference(wheel, tmp_path)
 
 
-def test_verified_recovery_only_replaces_a_broken_manifest(tmp_path, monkeypatch):
-    original = BytesIO()
-    book = openpyxl.Workbook()
-    sheet = book.create_sheet()
-    sheet.append(["Qty"])
-    sheet.append([7])
-    book.save(original)
-    book.close()
-    manifest = "[Content_Types].xml"
-    path = tmp_path / "generated.xlsx"
-    with ZipFile(original) as clean, ZipFile(path, "w") as damaged:
-        for part in clean.namelist():
-            damaged.writestr(part, b"<Types" if part == manifest else clean.read(part))
-    untouched = path.read_bytes()
-    package = object()
-    old = {"tables 1": {"error": "FormatError"}}
-    new = {"tables 1": _mapping({0: pd.DataFrame({"Qty": [7]})})}
+def test_date_fix_verifier_accepts_proven_fixes_and_rejects_regressions(tmp_path):
+    """Date-normalization verifier proves raw values + header semantics and blocks regressions."""
+    path = tmp_path / "dates.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["days_outstanding", "entered_stage_datetime", "invoice_date"])
+    ws.append([120, "2024-10-01 07:44:00", "2024-01-28"])
+    ws.append([338, "2024-10-03 19:18:00", "2024-03-03"])
+    wb.save(path)
+    wb.close()
 
-    def released_reader(source, inputs, output):
-        assert source is package
-        (name,) = json.loads(inputs.read_text())
-        repaired = inputs.parent / name
-        assert repaired != path
-        with ZipFile(repaired) as restored, ZipFile(original) as expected:
-            assert restored.namelist() == expected.namelist()
-            for part in expected.namelist():
-                assert restored.read(part) == expected.read(part)
-        return {"version": TAG.removeprefix("v"), "cases": [new]}
+    import messy_xlsx as api
 
-    monkeypatch.setattr(sys.modules[__name__], "_run", released_reader)
-    assert _compare_cases(package, [path], [old], [new]) == ([], 1)
-    assert path.read_bytes() == untouched
-    path.write_bytes(original.getvalue())
-    changes, recovered = _compare_cases(package, [path], [old], [new])
-    assert len(changes) == 1 and recovered == 0
+    actual = api.read_excel(path)
+    # Simulated v0.13.0 output where days_outstanding was corrupted into 1900s dates
+    # and entered_stage_datetime stayed raw strings.
+    old_df = actual.copy()
+    old_df["days_outstanding"] = pd.to_datetime(
+        old_df["days_outstanding"], unit="D", origin="1899-12-30"
+    )
+    old_df["entered_stage_datetime"] = pd.Series(
+        ["2024-10-01 07:44:00", "2024-10-03 19:18:00"], dtype="str"
+    )
 
+    changes, fixes = _compare_cases(
+        [path], [{"direct 0": _frame(old_df)}], [{"direct 0": _frame(actual)}]
+    )
+    assert changes == [] and fixes == 1
 
-def test_manifest_repair_cannot_hide_other_differences(monkeypatch):
-    failed = {"error": "FormatError"}
-    result = _mapping({0: pd.DataFrame({"Qty": [7]})})
-    previous = {"tables 0": failed}
-    candidate = {"tables 0": result}
-
-    def reject(old, new, restored):
-        monkeypatch.setattr(sys.modules[__name__], "_restored_reference", lambda *_: restored)
-        changes, recovered = _compare_cases(None, [None], [old], [new])
-        assert changes and recovered == 0
-
-    reject(previous, candidate, previous)  # The release still fails after repair.
-    reject(previous, {"tables 0": _mapping({0: pd.DataFrame({"Qty": [8]})})}, candidate)
-    reject({"tables 0": {"error": "StructureError"}}, candidate, candidate)
-    reject({"bulk": failed}, {"bulk": result}, {"bulk": result})
-    unrelated = {**candidate, "bulk": result}
-    reject({**previous, "bulk": failed}, unrelated, unrelated)
-    empty = {"tables 0": _mapping({})}
-    reject(previous, empty, empty)
+    # Regression: turning a genuine date column (invoice_date) into int64 must be REJECTED!
+    regressed_old = actual.copy()
+    regressed_new = actual.copy()
+    regressed_new["invoice_date"] = pd.Series([1, 2], dtype="int64")
+    changes_reg, fixes_reg = _compare_cases(
+        [path], [{"direct 0": _frame(regressed_old)}], [{"direct 0": _frame(regressed_new)}]
+    )
+    assert len(changes_reg) == 1 and fixes_reg == 0
 
 
 if __name__ == "__main__":

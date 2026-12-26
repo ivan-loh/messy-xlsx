@@ -73,14 +73,14 @@ damaged archives with their intact originals. They exercise shared and inline
 strings, date styles, hidden rows and multiple worksheets. Unresolved or
 ambiguous package links must still fail.
 
-`make test-release-parity` runs the current source and the local `v0.11.0`
+`make test-release-parity` runs the current source and the local `v0.13.0`
 tag in separate Python processes with the same dependencies. Both read
 temporary copies of the XLSX fixtures committed under `tests/` at `HEAD`.
 Staged, modified and untracked workbook contents are excluded. A checkout
 without the tag can use the published wheel, as the Linux CI job does.
 
 ```bash
-python tests/test_release_parity.py --wheel /path/to/messy_xlsx-0.11.0-py3-none-any.whl
+python tests/test_release_parity.py --wheel /path/to/messy_xlsx-0.13.0-py3-none-any.whl
 ```
 
 The [comparison](test_release_parity.py) verifies the wheel's SHA-256
@@ -90,11 +90,11 @@ bulk, table and preview reads. It reports case numbers, operations and
 changed fields. The case number is the zero-based position in the Git
 archive. Output fingerprints live only in the temporary directory.
 
-When a table read that failed in 0.11.0 succeeds, the comparison checks
-that the original manifest is unreadable. It then replaces only the
-manifest in a temporary copy using an independent workbook template and
-runs 0.11.0 again. All results must match the recovered workbook, including
-the table values, types and order.
+When a normalized column differs from `v0.13.0`, the comparison only accepts
+the change if it independently proves from the raw unnormalized cells and
+header semantics that `v0.13.0` either corrupted non-date integers into
+1900s Excel serial dates or failed to parse a named datetime column — never
+by hardcoding filenames or case numbers.
 
 Investigate each difference against the workbook and the documented API.
 For an intentional change, add an independent synthetic regression test

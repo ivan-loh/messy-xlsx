@@ -8,6 +8,7 @@ version = "0.13.0"
 description = "A Python library for parsing messy Excel files with intelligent structure detection and formula evaluation"
 readme = "README.md"
 license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 authors = [
     { name = "Ivan" }
@@ -63,7 +64,7 @@ dev = [
     "pre-commit>=4.0",
 ]
 docs = [
-    "mkdocs>=1.6",
+    "mkdocs>=1.6,<2",
     "mkdocs-material>=9.7",
     "mkdocstrings[python]>=1.0",
 ]
@@ -117,13 +118,8 @@ max-complexity = 10
 "tests/**/*.py" = ["S101", "C901"]
 # Pre-existing complex functions — refactor incrementally, don't block CI
 "src/messy_xlsx/detection/structure_analyzer.py" = ["C901"]
-"src/messy_xlsx/normalization/missing_values.py" = ["C901"]
-"src/messy_xlsx/normalization/type_coercion.py" = ["C901"]
-"src/messy_xlsx/multi_sheet.py" = ["C901"]
 "src/messy_xlsx/parsing/csv_handler.py" = ["C901"]
-"src/messy_xlsx/parsing/xls_handler.py" = ["C901"]
 "src/messy_xlsx/workbook.py" = ["C901"]
-"src/messy_xlsx/formulas/engine.py" = ["C901"]
 
 [tool.mypy]
 python_version = "3.11"
@@ -134,13 +130,15 @@ no_site_packages = true
 
 [[tool.mypy.overrides]]
 module = [
+    "defusedxml.*",
     "numpy.*",
     "pandas.*",
+    "pyarrow.*",
     "openpyxl.*",
     "python_calamine.*",
     "xlrd.*",
     "formulas.*",
-    "xlcalculator.*",
+    "schedula.*",
 ]
 ignore_missing_imports = true
 

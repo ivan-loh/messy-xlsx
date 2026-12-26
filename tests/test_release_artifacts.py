@@ -127,5 +127,21 @@ def test_disguised_payload_and_missing_files_are_rejected(tmp_path):
             verify_artifact(archive_path)
 
 
+def test_version_matches_pyproject():
+    """Ensure __version__ in __init__.py matches pyproject.toml."""
+    import messy_xlsx
+
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    assert messy_xlsx.__version__ == project["version"]
+
+
+def test_py_typed_exists():
+    """Ensure py.typed marker exists for PEP 561 compliance."""
+    import messy_xlsx
+
+    py_typed = Path(messy_xlsx.__file__).parent / "py.typed"
+    assert py_typed.exists(), f"py.typed marker not found at {py_typed}"
+
+
 if __name__ == "__main__":
     main(Path(sys.argv[1]))
