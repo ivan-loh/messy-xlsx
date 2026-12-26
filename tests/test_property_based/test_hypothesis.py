@@ -247,6 +247,10 @@ def test_mutated_ooxml_fuzz_raises_only_typed_errors_and_preserves_stream(
     assert mutated.tell() == 4
 
 
+# Default pandas.read_csv NA tokens reachable from the Hypothesis CSV text alphabet.
+_CSV_DEFAULT_NA_TOKENS = frozenset({"na", "n/a", "nan", "null", "none"})
+
+
 @settings(max_examples=25, deadline=None)
 @given(
     delimiter=st.sampled_from([",", ";", "\t"]),
@@ -255,7 +259,7 @@ def test_mutated_ooxml_fuzz_raises_only_typed_errors_and_preserves_stream(
         st.tuples(
             st.text(
                 alphabet="abcdefghijklmnopqrstuvwxyz0123456789 ,;\"'é", min_size=1, max_size=16
-            ),
+            ).filter(lambda s: s.lower() not in _CSV_DEFAULT_NA_TOKENS),
             st.integers(-5000, 5000),
         ),
         min_size=2,
