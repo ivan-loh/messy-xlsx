@@ -121,3 +121,29 @@ def test_table_selection_retains_detected_number_formats_and_explicit_footer():
         table = book.get_sheet().tables[0]
         frame = table.to_dataframe(SheetConfig(skip_footer=1))
     assert frame.to_dict("list") == {"product": ["One", "Two"], "amount": [1234.5, 2345.99]}
+
+
+def test_multi_table_per_table_divergent_locale_and_merges_in_second_table(tmp_path):
+    """Table 1 (US amounts) and Table 2 (EU amounts + merged region cells) parse independently."""
+    path = tmp_path / "divergent_tables.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["Product", "USD_Amount"])
+    ws.append(["Alpha", "$1,234.50"])
+    ws.append(["Beta", "$2,500.75"])
+    ws.append([])
+    ws.append([])
+    ws.append(["Region", "Units", "EUR_Amount"])
+    ws.append(["Berlin", 10, "1.234,50"])
+    ws.append([None, 20, "2.500,75"])
+    ws.merge_cells("A7:A8")
+    wb.save(path)
+    wb.close()
+
+    t1, t2 = read_excel_tables(path)
+    assert t1.to_dict("list") == {"product": ["Alpha", "Beta"], "usd_amount": [1234.5, 2500.75]}
+    assert t2.to_dict("list") == {
+        "region": ["Berlin", "Berlin"],
+        "units": [10, 20],
+        "eur_amount": [1234.5, 2500.75],
+    }

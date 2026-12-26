@@ -1,4 +1,6 @@
-"""Tests for shared handler utility functions."""
+"""Contract tests for Excel coordinate/range helpers, column naming, flatten, and legacy handler utils."""
+
+from __future__ import annotations
 
 from io import BytesIO
 from pathlib import Path
@@ -14,49 +16,17 @@ from messy_xlsx.parsing.base_handler import (
     read_file_content,
     reset_buffer,
 )
-from messy_xlsx.utils import cell_ref_to_coords, coords_to_cell_ref, parse_range
+from messy_xlsx.utils import (
+    BIGQUERY_RESERVED_WORDS,
+    cell_ref_to_coords,
+    coords_to_cell_ref,
+    flatten,
+    parse_range,
+    sanitize_column_name,
+    unique_column_names,
+)
 
 pytestmark = pytest.mark.contract
-
-
-class TestIsFileobj:
-    def test_bytesio_is_fileobj(self) -> None:
-        assert is_fileobj(BytesIO()) is True
-
-    def test_path_is_not_fileobj(self) -> None:
-        assert is_fileobj(Path("test.xlsx")) is False
-
-
-class TestResetBuffer:
-    def test_resets_position(self) -> None:
-        buf = BytesIO(b"hello")
-        buf.read(3)
-        assert buf.tell() == 3
-        reset_buffer(buf)
-        assert buf.tell() == 0
-
-    def test_no_seek_does_not_raise(self) -> None:
-        class NoSeek:
-            pass
-
-        reset_buffer(NoSeek())  # should not raise
-
-
-class TestGetFileDesc:
-    def test_stream_description(self) -> None:
-        assert get_file_desc(BytesIO()) == "<stream>"
-
-    def test_path_description(self) -> None:
-        p = Path("/tmp/test.xlsx")
-        assert "test.xlsx" in get_file_desc(p)
-
-
-class TestReadFileContent:
-    def test_reads_all_content(self) -> None:
-        buf = BytesIO(b"hello world")
-        buf.read(5)  # advance position
-        result = read_file_content(buf)
-        assert result == b"hello world"
 
 
 @given(
@@ -84,3 +54,54 @@ def test_invalid_cell_reference_raises_value_error(invalid):
 def test_invalid_range_raises_value_error(invalid):
     with pytest.raises(ValueError):
         parse_range(invalid)
+
+
+@given(
+    cols=st.lists(
+        st.one_of(
+            st.none(),
+            st.sampled_from(["SELECT", "Order ID", "Order-ID", "order_id_1", "123", "a" * 310]),
+            st.text(alphabet="abcABC012 _-/", min_size=0, max_size=20),
+        ),
+        min_size=1,
+        max_size=15,
+    ),
+    preserve_labels=st.booleans(),
+)
+def test_unique_column_names_guarantees_uniqueness_and_bigquery_validity(cols, preserve_labels):
+    """unique_column_names always returns distinct labels; sanitized mode satisfies BQ naming & idempotency."""
+    result = unique_column_names(cols, preserve_labels=preserve_labels)
+    assert len(result) == len(cols)
+    assert len(set(result)) == len(cols)
+    if not preserve_labels:
+        for name in result:
+            assert 1 <= len(name) <= 300
+            assert name not in BIGQUERY_RESERVED_WORDS
+        assert unique_column_names(result, preserve_labels=False) == result
+    else:
+        sanitized = [sanitize_column_name(c) for c in result]
+        assert len(set(sanitized)) == len(cols)
+
+
+def test_flatten_handles_nested_iterables_and_preserves_strings_and_bytes():
+    assert flatten([1, [2, (3, 4)], "abc", b"xy", []]) == [1, 2, 3, 4, "abc", b"xy"]
+    assert flatten("scalar") == ["scalar"]
+    assert flatten(42) == [42]
+
+
+def test_legacy_base_handler_stream_helpers():
+    """Preserve backward compatibility of base_handler stream utility functions."""
+    buf = BytesIO(b"hello world")
+    assert is_fileobj(buf) is True
+    assert is_fileobj(Path("test.xlsx")) is False
+    assert get_file_desc(buf) == "<stream>"
+    assert "test.xlsx" in get_file_desc(Path("test.xlsx"))
+
+    buf.read(5)
+    assert buf.tell() == 5
+    reset_buffer(buf)
+    assert buf.tell() == 0
+    reset_buffer(object())  # no seek attribute -> safe no-op
+
+    buf.read(5)
+    assert read_file_content(buf) == b"hello world"

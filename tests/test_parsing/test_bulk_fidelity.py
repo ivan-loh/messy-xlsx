@@ -27,7 +27,7 @@ pytestmark = pytest.mark.contract
 
 def _write(path, rows):
     if path.suffix == ".xls":
-        import xlwt
+        xlwt = pytest.importorskip("xlwt")
 
         book = xlwt.Workbook()
         sheet = book.add_sheet("Data")

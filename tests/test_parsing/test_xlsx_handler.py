@@ -1,9 +1,16 @@
 """Unit tests for XLSXHandler."""
 
+from io import BytesIO
+
+import openpyxl
 import pandas as pd
 import pytest
 
-from messy_xlsx.parsing import ParseOptions, XLSXHandler
+from messy_xlsx._source import SourceHandle
+from messy_xlsx.exceptions import FileError, FormatError
+from messy_xlsx.parsing import ParseOptions, XLSXHandler, xlsx_handler
+
+pytestmark = pytest.mark.contract
 
 
 class TestXLSXHandler:
@@ -39,14 +46,74 @@ class TestXLSXHandler:
 
         assert sheet_names == ["Data"]
 
-    def test_validate_file(self, sample_xlsx):
-        """Test file validation."""
+    def test_get_sheet_names_falls_back_to_openpyxl(self, sample_xlsx, monkeypatch):
+        """Calamine failure falls back cleanly to openpyxl sheet inspection."""
+        from python_calamine import CalamineError
+
+        def fail_calamine(*args, **kwargs):
+            raise CalamineError("forced calamine failure")
+
+        monkeypatch.setattr(xlsx_handler, "load_calamine_workbook", fail_calamine)
+        assert XLSXHandler().get_sheet_names(sample_xlsx) == ["Data"]
+
+    def test_get_sheet_names_error_mapping(self, tmp_path, sample_xlsx, monkeypatch):
+        """PermissionError maps to FileError and invalid archives map to FormatError."""
+        bad = tmp_path / "broken.xlsx"
+        bad.write_bytes(b"not a valid zip")
+        with pytest.raises(FormatError):
+            XLSXHandler().get_sheet_names(bad)
+
+        def fail_calamine(*args, **kwargs):
+            raise ValueError("skip calamine")
+
+        def deny_openpyxl(*args, **kwargs):
+            raise PermissionError("blocked")
+
+        monkeypatch.setattr(xlsx_handler, "load_calamine_workbook", fail_calamine)
+        monkeypatch.setattr(xlsx_handler, "load_workbook", deny_openpyxl)
+        with pytest.raises(FileError) as caught:
+            XLSXHandler().get_sheet_names(sample_xlsx)
+        assert caught.value.context["operation"] == "get_sheets"
+
+    def test_validate_file(self, sample_xlsx, tmp_path):
+        """Test file validation for valid and corrupted XLSX files."""
         handler = XLSXHandler()
 
         is_valid, error = handler.validate(sample_xlsx)
-
         assert is_valid is True
         assert error is None
+
+        corrupt = tmp_path / "corrupt.xlsx"
+        corrupt.write_bytes(b"not an xlsx")
+        is_valid_bad, bad_error = handler.validate(corrupt)
+        assert is_valid_bad is False
+        assert bad_error
+
+    def test_openpyxl_fallback_default_sheet_missing_sheet_and_permission_error(
+        self, sample_xlsx, monkeypatch
+    ):
+        """Openpyxl fallback resolves active sheet on None and maps errors accurately."""
+        handler = XLSXHandler()
+        with SourceHandle(sample_xlsx) as source:
+            df = handler._parse_openpyxl(source, None, ParseOptions())
+            assert df["Name"].tolist() == ["Alice", "Bob", "Charlie"]
+
+            with pytest.raises(FormatError, match="not found"):
+                handler._parse_openpyxl(source, "MissingSheet", ParseOptions())
+
+        def deny(*args, **kwargs):
+            raise PermissionError("denied")
+
+        monkeypatch.setattr(xlsx_handler, "load_workbook", deny)
+        with SourceHandle(sample_xlsx) as source, pytest.raises(FileError) as caught:
+            handler._parse_openpyxl(source, "Data", ParseOptions())
+        assert caught.value.context["operation"] == "open"
+
+    @pytest.mark.parametrize("bad_range", ["not-a-range", "Z1:A1", "A10:A5", "A1:XFE1"])
+    def test_invalid_cell_range_raises_format_error(self, sample_xlsx, bad_range):
+        """Out-of-bounds or inverted cell ranges raise FormatError."""
+        with pytest.raises(FormatError, match="Invalid cell range"):
+            XLSXHandler().parse(sample_xlsx, "Data", ParseOptions(cell_range=bad_range))
 
     def test_handle_merged_cells(self, merged_cells_xlsx):
         """Test handling merged cells."""
@@ -60,6 +127,56 @@ class TestXLSXHandler:
             "Sales Report__Q1": [100, 200],
             "Sales Report__Q2": [150, 250],
         }
+
+    def test_clipped_cell_range_retains_outside_merge_anchor(self):
+        """Selecting a sub-range inside a merged cell preserves the outside anchor under fill."""
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Merged"
+        ws["A1"] = "Region"
+        ws["B1"] = "Value"
+        ws["A2"] = "North"
+        ws["B2"] = 10
+        ws["B3"] = 20
+        ws["B4"] = 30
+        ws.merge_cells("A2:A4")
+        buf = BytesIO()
+        wb.save(buf)
+        wb.close()
+        buf.seek(0)
+
+        df_fill = XLSXHandler().parse(
+            buf,
+            "Merged",
+            ParseOptions(cell_range="A3:B4", header_rows=0, merge_strategy="fill"),
+        )
+        assert df_fill.values.tolist() == [["North", 20], ["North", 30]]
+
+        df_first = XLSXHandler().parse(
+            buf,
+            "Merged",
+            ParseOptions(cell_range="A3:B4", header_rows=0, merge_strategy="first_only"),
+        )
+        assert df_first.iloc[:, 0].isna().all()
+        assert df_first.iloc[:, 1].tolist() == [20, 30]
+
+    def test_openpyxl_frame_preserves_exact_large_integers(self):
+        """Nullable int64, >int64, and exact-floatable large ints preserve fidelity."""
+        int64_val = 2**53 + 1
+        huge_val = 2**63 + 7
+        exact_float_int = 2**54
+        rows = [
+            [int64_val, huge_val, exact_float_int],
+            [None, None, 1.5],
+        ]
+        frame = XLSXHandler._openpyxl_frame(rows, ["i64", "huge", "exact_f"], set())
+        assert str(frame["i64"].dtype) == "Int64"
+        assert int(frame["i64"].iloc[0]) == int64_val
+        assert pd.isna(frame["i64"].iloc[1])
+        assert frame["huge"].dtype == object
+        assert frame["huge"].iloc[0] == huge_val
+        assert pd.api.types.is_float_dtype(frame["exact_f"].dtype)
+        assert frame["exact_f"].iloc[0] == float(exact_float_int)
 
     @pytest.mark.parametrize("data_only", [False, True])
     def test_skip_metadata_and_read_formulas(self, messy_xlsx, data_only):

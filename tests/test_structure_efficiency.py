@@ -10,6 +10,8 @@ from python_calamine import CalamineError
 from messy_xlsx.detection import StructureAnalyzer
 from messy_xlsx.exceptions import StructureError
 
+pytestmark = pytest.mark.contract
+
 
 @pytest.mark.parametrize("underreported", [True, False])
 def test_sparse_sheet_does_not_materialize_its_declared_rectangle(
@@ -46,6 +48,7 @@ def test_sparse_sheet_does_not_materialize_its_declared_rectangle(
     assert (result.data_end_col, result.data_end_row) == (16384, 1048576)
     assert result.hidden_rows == [1048576]
     assert 3 in result.blank_rows
+    assert len(result.blank_rows) <= 10_000
     assert 16384 in result.sparse_columns
 
 

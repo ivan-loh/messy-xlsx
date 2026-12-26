@@ -1,4 +1,6 @@
-"""Unit tests for StructureAnalyzer."""
+"""Unit and contract tests for StructureAnalyzer."""
+
+from __future__ import annotations
 
 import openpyxl
 import pytest
@@ -7,12 +9,13 @@ from messy_xlsx import MessyWorkbook
 from messy_xlsx.cache import StructureCache
 from messy_xlsx.detection import StructureAnalyzer
 
+pytestmark = pytest.mark.contract
+
 
 class TestStructureAnalyzer:
-    """Test structure analysis functionality."""
+    """Test structure analysis across clean, messy, merged, pivot, footer, and multi-table sheets."""
 
     def test_analyze_simple_structure(self, sample_xlsx):
-        """Test analyzing simple file structure."""
         with MessyWorkbook(sample_xlsx) as wb:
             structure = wb.get_structure("Data")
 
@@ -23,42 +26,59 @@ class TestStructureAnalyzer:
             assert not structure.has_formulas
             assert structure.blank_rows == []
             assert structure.metadata_rows == []
-
-    def test_header_detection(self, sample_xlsx):
-        """Test header row detection."""
-        with MessyWorkbook(sample_xlsx) as wb:
-            structure = wb.get_structure("Data")
-
             assert structure.header_row == 1
             assert 0.5 <= structure.header_confidence <= 1
+            assert (structure.data_start_row, structure.data_end_row) == (1, 4)
+            assert (structure.data_start_col, structure.data_end_col) == (1, 3)
 
-    def test_detect_messy_structure(self, messy_xlsx):
-        """Test detecting messy file structure."""
+    def test_detect_messy_structure_and_formulas(self, messy_xlsx):
         with MessyWorkbook(messy_xlsx) as wb:
             structure = wb.get_structure("Report")
 
-            # Should detect metadata rows before data
             assert structure.header_row == 4
             assert structure.metadata_rows == [1, 2]
             assert structure.blank_rows == [3, 7]
             assert not structure.is_pivot
+            assert structure.has_formulas is True
+            # Grand Total row must not be stripped as an inferred notes footer
             assert structure.suggested_skip_footer == 0
 
-    def test_detect_data_region(self, sample_xlsx):
-        """Test data region detection."""
-        with MessyWorkbook(sample_xlsx) as wb:
-            structure = wb.get_structure("Data")
+    def test_detect_pivot_merged_headers_merged_data_and_notes_footer(self, tmp_path):
+        """Positive detection checks for is_pivot, merged_in_headers, merged_in_data, and skip_footer."""
+        path = tmp_path / "features.xlsx"
+        wb = openpyxl.Workbook()
 
-            assert (structure.data_start_row, structure.data_end_row) == (1, 4)
-            assert (structure.data_start_col, structure.data_end_col) == (1, 3)
+        # Sheet 1: Pivot-like sheet
+        ws_pivot = wb.active
+        ws_pivot.title = "Pivot"
+        ws_pivot.append(["Row Labels", "Sum of Revenue"])
+        ws_pivot.append(["North", 1000])
+        ws_pivot.append(["Grand Total", 1000])
 
-    def test_detect_formulas(self, messy_xlsx):
-        """Test formula detection on a workbook known to contain formulas."""
-        with MessyWorkbook(messy_xlsx) as wb:
-            structure = wb.get_structure("Report")
+        # Sheet 2: Merged headers + merged data + trailing notes footer
+        ws_merged = wb.create_sheet("MergedAndFooter")
+        ws_merged.append(["Region", "Sales", "Notes"])
+        ws_merged.merge_cells("A1:B1")  # Merged inside header row
+        ws_merged.append(["North", 100, "ok"])
+        ws_merged.append(["North", 200, "ok"])
+        ws_merged.merge_cells("A2:A3")  # Merged inside data rows
+        ws_merged.append(["South", 300, "ok"])
+        ws_merged.append([])
+        ws_merged.append(["Source: Internal Finance Export"])
+        ws_merged.append(["Notes: Preliminary unaudited figures"])
 
-            # messy_xlsx fixture has formulas (=B5+C5, =SUM(...), etc.)
-            assert structure.has_formulas is True
+        wb.save(path)
+        wb.close()
+
+        analyzer = StructureAnalyzer()
+        pivot_info = analyzer.analyze(path, "Pivot")
+        assert pivot_info.is_pivot is True
+
+        merged_info = analyzer.analyze(path, "MergedAndFooter")
+        assert merged_info.header_row == 1
+        assert merged_info.merged_in_headers is True
+        assert merged_info.merged_in_data is True
+        assert merged_info.suggested_skip_footer >= 2
 
     def test_uncached_formula_outside_data_does_not_expand_structure(self, tmp_path):
         """Formula expressions must not replace cached-value structure evidence."""
@@ -72,14 +92,11 @@ class TestStructureAnalyzer:
 
         structure = StructureAnalyzer().analyze(file_path, "Data", force=True)
 
-        assert structure.data_start_row == 1
-        assert structure.data_end_row == 1
-        assert structure.data_start_col == 1
-        assert structure.data_end_col == 1
+        assert (structure.data_start_row, structure.data_end_row) == (1, 1)
+        assert (structure.data_start_col, structure.data_end_col) == (1, 1)
         assert structure.has_formulas is False
 
     def test_merged_cell_detection(self, merged_cells_xlsx):
-        """Test merged cell detection."""
         with MessyWorkbook(merged_cells_xlsx) as wb:
             structure = wb.get_structure("Data")
 
@@ -89,7 +106,6 @@ class TestStructureAnalyzer:
             assert not structure.merged_in_headers
 
     def test_multi_table_detection(self, multi_table_xlsx):
-        """Test multiple table detection."""
         with MessyWorkbook(multi_table_xlsx) as wb:
             structure = wb.get_structure("Data")
 
@@ -101,7 +117,6 @@ class TestStructureAnalyzer:
             ] == [(1, 2, 4, True), (7, 8, 10, True)]
 
     def test_locale_detection(self, european_xlsx):
-        """Test locale detection."""
         with MessyWorkbook(european_xlsx) as wb:
             structure = wb.get_structure("Data")
 

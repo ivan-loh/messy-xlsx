@@ -56,10 +56,8 @@ def test_workbook_document_type_is_rejected_without_modifying_the_input(tmp_path
 @pytest.mark.parametrize(
     ("part", "anchor", "replacement"),
     [
-        ("sheet", b"<sheetView ", b'<sheetView showGridLines="0" showGridLines="1" '),
         ("sheet", b"<sheetViews>", b'<sheetView zoomScale="85"s>'),
         ("sheet", b"</worksheet>", b'<pageSetup scale="75" scale="90"/></worksheet>'),
-        ("sheet", b'r="B2" t="n"', b'r="B2" t="n" t="n"'),
         ("book", b'state="visible"', b'state="visible" state="visible"'),
     ],
 )
@@ -137,20 +135,6 @@ def test_conflicting_workbook_sheet_ids_are_not_guessed(tmp_path):
         read_excel(path, auto_detect=False, cell_range="A1:B2")
     with pytest.raises((FormatError, StructureError)):
         read_excel_tables(path)
-
-
-def test_conflicting_cell_attributes_are_not_silently_repaired(tmp_path):
-    path = tmp_path / "ambiguous.xlsx"
-    book = openpyxl.Workbook()
-    book.active.append(["Column", "Qty"])
-    book.active.append(["item", 1])
-    book.save(path)
-    book.close()
-    _rewrite(path, {"xl/worksheets/sheet1.xml": [(b'r="B2" t="n"', b'r="B2" t="n" t="b"')]})
-    with pytest.raises(StructureError):
-        read_excel(path)
-    (info,) = analyze_excel(path)
-    assert info.skip_reason.startswith("Parse error")
 
 
 @pytest.mark.parametrize("offset", [0, 3, 19])

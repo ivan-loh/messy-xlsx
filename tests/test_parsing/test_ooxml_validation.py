@@ -245,3 +245,37 @@ def test_cached_analysis_does_not_validate_a_replacement_file(tmp_path):
     with pytest.raises(FormatError):
         MultiSheetParser(path).read_raw_sheet(info.name)
     assert formula_cache_counts(path, ["Summary"]) == {"Summary": (0, 1)}
+
+
+def test_ooxml_repair_enforces_byte_and_attribute_limits(monkeypatch):
+    from messy_xlsx import _ooxml
+
+    xml_with_17_dups = (
+        b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+        + b"".join(
+            f'<row r="{i}"><c r="A{i}" t="n" t="n"><v>{i}</v></c></row>'.encode()
+            for i in range(1, 18)
+        )
+        + b"</sheetData></worksheet>"
+    )
+    with pytest.raises(ValueError, match="Too many malformed XML attributes"):
+        _ooxml._repaired_xml(xml_with_17_dups)
+
+    monkeypatch.setattr(_ooxml, "_MAX_REPAIR_BYTES", 32)
+    with pytest.raises(ValueError, match="exceeds the repair limit"):
+        _ooxml.repaired_xml_stream(BytesIO(b"<root>" + b"x" * 64 + b"</root>"))
+
+
+def test_workbook_xml_repair_passthrough_and_malformed_pivot_rels():
+    from messy_xlsx import _ooxml
+
+    buf = BytesIO()
+    with ZipFile(buf, "w") as archive:
+        archive.writestr("xl/other.xml", b"<ok/>")
+        archive.writestr("xl/worksheets/_rels/sheet1.xml.rels", b"<Relationships><broken>")
+    buf.seek(0)
+    with ZipFile(buf) as archive:
+        repair = _ooxml.WorkbookXMLRepair(archive)
+        assert repair.read("xl/other.xml") == b"<ok/>"
+        assert _ooxml.has_pivot_table(archive, "xl/worksheets/sheet1.xml") is False
+        assert _ooxml.has_pivot_table(archive, "xl/worksheets/sheet2.xml") is False

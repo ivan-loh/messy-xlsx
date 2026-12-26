@@ -273,6 +273,15 @@ def test_enum_members_and_values(name):
             assert enum[key] == value
 
 
+def test_package_all_is_unique_importable_and_completely_locked():
+    """Every symbol in messy_xlsx.__all__ is unique, importable, and covered by an API contract."""
+    assert len(api.__all__) == len(set(api.__all__))
+    for name in api.__all__:
+        assert hasattr(api, name), name
+    covered = set(FUNCTIONS) | set(CONSTRUCTORS) | set(ENUMS)
+    assert set(api.__all__) == covered
+
+
 def test_public_properties_on_returned_objects():
     source = BytesIO()
     book = openpyxl.Workbook()

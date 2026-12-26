@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from datetime import datetime
+from importlib import import_module
 from io import BytesIO
 from string import ascii_lowercase
 
@@ -15,56 +16,6 @@ from openpyxl.utils import get_column_letter, quote_sheetname
 import messy_xlsx as api
 
 pytestmark = pytest.mark.contract
-
-# Existing callers must still be able to import these names. New exports are fine.
-PUBLIC_TYPES = [
-    "CellValue",
-    "CircularRefStrategy",
-    "CircularReferenceError",
-    "DataType",
-    "FileError",
-    "FormatError",
-    "FormatInfo",
-    "FormatType",
-    "FormulaConfig",
-    "FormulaError",
-    "FormulaEvaluationMode",
-    "HeaderDetectionMode",
-    "HeaderFallback",
-    "MergeStrategy",
-    "MessyWorkbook",
-    "MessyXlsxError",
-    "MultiSheetOptions",
-    "MultiSheetParser",
-    "NormalizationError",
-    "SheetConfig",
-    "SheetError",
-    "SheetInfo",
-    "SheetViews",
-    "StructureError",
-    "StructureInfo",
-    "UnsupportedFunctionError",
-]
-PUBLIC_FUNCTIONS = [
-    "analyze_excel",
-    "analyze_structure",
-    "formula_cache_counts",
-    "read_all_sheets",
-    "read_excel",
-    "read_excel_tables",
-    "sanitize_column_name",
-]
-
-
-def test_package_exports_remain_importable():
-    assert set(PUBLIC_TYPES + PUBLIC_FUNCTIONS) <= set(api.__all__)
-    assert len(api.__all__) == len(set(api.__all__))
-    for name in api.__all__:
-        assert hasattr(api, name), name
-    for name in PUBLIC_TYPES:
-        assert isinstance(getattr(api, name), type), name
-    for name in PUBLIC_FUNCTIONS:
-        assert callable(getattr(api, name)), name
 
 
 def _save(book):
@@ -303,3 +254,82 @@ def test_legacy_positional_multi_sheet_options_still_route_to_the_right_fields(s
     assert legacy["Data"].columns.tolist() == ["Name", "Age", "City"]
     assert legacy["Data"]["Age"].tolist() == [30, 25, 35]
     pd.testing.assert_frame_equal(legacy["Data"], modern["Data"])
+
+
+@pytest.mark.parametrize(
+    "module, name",
+    [
+        ("models", "CellValue"),
+        ("models", "SheetConfig"),
+        ("exceptions", "FileError"),
+        ("exceptions", "CircularReferenceError"),
+        ("formulas", "FormulaConfig"),
+        ("multi_sheet", "MultiSheetParser"),
+        ("workbook", "MessyWorkbook"),
+    ],
+)
+def test_submodule_imports_refer_to_same_public_types(module, name):
+    """Top-level exports and submodule definitions must be identical objects."""
+    assert getattr(import_module(f"messy_xlsx.{module}"), name) is getattr(api, name)
+
+
+def test_public_exception_hierarchy():
+    """All library exception classes derive cleanly from MessyXlsxError."""
+    for exc_cls in (
+        api.FileError,
+        api.FormatError,
+        api.StructureError,
+        api.NormalizationError,
+        api.FormulaError,
+        api.CircularReferenceError,
+        api.UnsupportedFunctionError,
+    ):
+        assert issubclass(exc_cls, api.MessyXlsxError)
+    assert issubclass(api.CircularReferenceError, api.FormulaError)
+    assert issubclass(api.UnsupportedFunctionError, api.FormulaError)
+
+
+def test_read_all_sheets_matches_workbook_to_dataframes_for_data_sheets(tmp_path):
+    """read_all_sheets() and MessyWorkbook.to_dataframes() produce identical data on normal sheets."""
+    path = tmp_path / "two_sheets.xlsx"
+    source = openpyxl.Workbook()
+    first = source.active
+    first.title = "First"
+    first.append(["Name", "Value"])
+    first.append(["A", 1])
+    second = source.create_sheet("Second")
+    second.append(["Name", "Value"])
+    second.append(["B", 2])
+    source.save(path)
+    source.close()
+
+    helper_results = api.read_all_sheets(path)
+    with api.MessyWorkbook(path) as workbook:
+        workbook_results = workbook.to_dataframes()
+
+    assert list(helper_results) == list(workbook_results) == ["First", "Second"]
+    for name in helper_results:
+        pd.testing.assert_frame_equal(helper_results[name], workbook_results[name])
+
+
+def test_get_structure_respects_workbook_header_patterns_without_cache_leak(tmp_path):
+    """Detection configuration (header_patterns) must not leak through the global structure cache."""
+    path = tmp_path / "pattern_cache.xlsx"
+    source = openpyxl.Workbook()
+    sheet = source.active
+    sheet.append(["First field", "Second field", "Third field"])
+    sheet.append([1, 2, 3])
+    source.save(path)
+    source.close()
+
+    plain_config = api.SheetConfig(header_patterns=None)
+    pattern_config = api.SheetConfig(
+        header_patterns=[r"first field", r"second field", r"third field"]
+    )
+
+    with api.MessyWorkbook(path, sheet_config=plain_config) as workbook:
+        plain = workbook.get_structure()
+    with api.MessyWorkbook(path, sheet_config=pattern_config) as workbook:
+        patterned = workbook.get_structure()
+
+    assert patterned.header_confidence > plain.header_confidence

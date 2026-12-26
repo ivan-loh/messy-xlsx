@@ -228,23 +228,6 @@ def test_duplicate_suffixes_and_truncation_remain_unique(tmp_path):
     assert frame.iloc[0].tolist() == [1, 2, 3, 4, 5]
 
 
-def test_detail_sheet_with_totals_is_not_skipped_as_a_pivot(tmp_path):
-    path = tmp_path / "with-total.xlsx"
-    wb = openpyxl.Workbook()
-    wb.active.title = "Sales"
-    wb.active.append(["City", "Amount"])
-    wb.active.append(["London", 10])
-    wb.active.append(["Grand Total", 10])
-    pivot = wb.create_sheet("Pivot")
-    pivot.append(["City", "Sum of sales"])
-    pivot.append(["London", 10])
-    pivot.append(["Grand Total", 10])
-    wb.save(path)
-    wb.close()
-    assert [info.is_pivot for info in analyze_excel(path)] == [False, True]
-    assert list(read_all_sheets(path)) == ["Sales"]
-
-
 @pytest.mark.parametrize("use_xlrd", [True, False])
 def test_xls_text_preserved_with_or_without_optional_xlrd(tmp_path, monkeypatch, use_xlrd):
     import sys

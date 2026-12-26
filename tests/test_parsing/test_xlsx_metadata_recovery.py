@@ -12,6 +12,8 @@ from messy_xlsx import MessyWorkbook, SheetConfig
 from messy_xlsx.parsing import ParseOptions, XLSXHandler
 from messy_xlsx.parsing.parse_plan import compile_parse_plan
 
+pytestmark = pytest.mark.contract
+
 
 @pytest.fixture(params=["view", "sort"])
 def workbook_with_bad_metadata(request):

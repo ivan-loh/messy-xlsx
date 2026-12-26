@@ -1,5 +1,6 @@
 """Mechanics and output contracts for shared workbook operations."""
 
+import gc
 from collections import Counter
 from contextlib import contextmanager
 from weakref import ref
@@ -155,6 +156,7 @@ def test_views_close_early_and_release_previous_buffers(tabs, calls):
         first = next(views)
         raw = ref(first.raw)
         del first
+        gc.collect()
         assert next(views).info.is_empty
         assert raw() is None
         assert _worksheet._active_read.get() is None

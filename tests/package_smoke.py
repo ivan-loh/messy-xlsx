@@ -1,7 +1,9 @@
 """Exercise a built distribution in a fresh environment without test dependencies."""
 
+import sys
 import tomllib
 from importlib.metadata import version
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -11,10 +13,15 @@ import messy_xlsx as api
 
 
 def main():
-    project = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    root = Path(__file__).resolve().parents[1]
+    project = root / "pyproject.toml"
     with project.open("rb") as f:
         expected_version = tomllib.load(f)["project"]["version"]
     assert api.__version__ == version("messy-xlsx") == expected_version
+    if "--allow-editable" not in sys.argv:
+        assert not Path(api.__file__).resolve().is_relative_to(root / "src"), (
+            f"Smoke test imported source tree instead of built distribution: {api.__file__}"
+        )
     assert Path(api.__file__).with_name("py.typed").is_file()
     with TemporaryDirectory() as directory:
         path = Path(directory) / "generated.xlsx"
@@ -71,6 +78,24 @@ def main():
         assert api.read_excel_tables(str(path))[0].equals(frame)
         preview = api.read_excel(str(path), cell_range="A2:B4", auto_detect=False)
         assert preview.equals(frame.head(2))
+
+        # Stream cursor preservation + CSV round-trip + cached formula mode
+        stream = BytesIO(path.read_bytes())
+        stream.seek(5)
+        assert api.read_excel(stream).equals(frame)
+        assert not stream.closed and stream.tell() == 5
+
+        csv_path = Path(directory) / "export.csv"
+        csv_path.write_text("Code,Amount\n001,10.5\n002,20.25\n", encoding="utf-8")
+        csv_frame = api.read_excel(csv_path)
+        assert csv_frame.to_dict("list") == {"code": [1, 2], "amount": [10.5, 20.25]}
+        csv_text = api.read_excel(csv_path, type_hints={"code": "STRING"})
+        assert csv_text.to_dict("list") == {"code": ["001", "002"], "amount": [10.5, 20.25]}
+
+        with api.MessyWorkbook(
+            path, formula_config=api.FormulaConfig(mode=api.FormulaEvaluationMode.CACHED_ONLY)
+        ) as wb:
+            assert wb.get_cell(sheet.title, 3, 2).value == 0
 
 
 if __name__ == "__main__":

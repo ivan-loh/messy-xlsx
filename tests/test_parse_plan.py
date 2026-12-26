@@ -1,29 +1,28 @@
-"""Characterize parse decisions before extracting a pure parse-plan compiler."""
+"""Pure contract tests for the immutable parse-plan compiler."""
 
 from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import FrozenInstanceError, fields, replace
-from pathlib import Path
-from types import SimpleNamespace
-from typing import Any, ClassVar
+from typing import Any
 
-import openpyxl
-import pandas as pd
 import pytest
-from pandas.testing import assert_frame_equal
 
-import messy_xlsx.workbook as workbook_module
-from messy_xlsx import MessyWorkbook, SheetConfig, StructureInfo
-from messy_xlsx._source import SourceHandle
+from messy_xlsx import SheetConfig, StructureInfo
 from messy_xlsx.enums import FormatType, HeaderDetectionMode, HeaderFallback, MergeStrategy
 from messy_xlsx.exceptions import StructureError
+from messy_xlsx.models import TableInfo
 from messy_xlsx.parsing import ParseOptions
 from messy_xlsx.parsing.parse_plan import (
     ParsePlan,
+    _detected_header_rows,
     compile_parse_plan,
     requires_structure_analysis,
+    resolve_empty_selection,
+    resolve_table_config,
 )
+
+pytestmark = pytest.mark.contract
 
 
 def _structure(**overrides: Any) -> StructureInfo:
@@ -111,6 +110,31 @@ def _compile_with_structure(config: SheetConfig, structure: StructureInfo) -> Pa
             id="smart-low-confidence-preserves-config",
         ),
         pytest.param(
+            SheetConfig(header_detection_mode="smart"),
+            _structure(
+                data_start_row=3,
+                data_start_col=2,
+                data_end_col=2,
+                header_row=None,
+                header_rows_count=0,
+                header_confidence=0.0,
+            ),
+            (2, 0),
+            id="smart-unlabelled-single-column-list",
+        ),
+        pytest.param(
+            SheetConfig(header_detection_mode="smart", include_hidden=False),
+            _structure(
+                data_start_row=2,
+                header_row=2,
+                header_rows_count=1,
+                header_confidence=0.2,
+                hidden_rows=[2],
+            ),
+            (1, 0),
+            id="smart-hidden-first-label-preserves-records",
+        ),
+        pytest.param(
             SheetConfig(
                 header_detection_mode="manual",
                 skip_rows=2,
@@ -148,6 +172,11 @@ def test_auto_error_fallback_preserves_inputs() -> None:
 
     assert config == config_before
     assert structure == structure_before
+
+
+def test_detected_header_rows_requires_header_row() -> None:
+    with pytest.raises(ValueError, match="detected header row is required"):
+        _detected_header_rows(SheetConfig(), _structure(header_row=None))
 
 
 @pytest.mark.parametrize("mode", ["auto", "smart"])
@@ -348,6 +377,37 @@ def test_structure_application_preserves_every_user_option_and_inputs() -> None:
 
 
 @pytest.mark.parametrize(
+    ("locale", "decimal", "thousands", "expected"),
+    [
+        ("en_US", None, None, (".", ",")),
+        ("de_DE", None, None, (",", ".")),
+        ("fr_FR", None, None, (",", " ")),
+        ("de_CH", None, None, (".", "'")),
+        ("de_DE", ".", "_", (".", "_")),
+        ("de_DE", "!", None, ("!", None)),
+        ("de_DE", None, "_", (None, "_")),
+        ("auto", None, None, (None, None)),
+    ],
+)
+def test_locale_separator_matrix(
+    locale: str,
+    decimal: str | None,
+    thousands: str | None,
+    expected: tuple[str | None, str | None],
+) -> None:
+    config = SheetConfig(
+        auto_detect=False,
+        locale=locale,
+        decimal_separator=decimal,
+        thousands_separator=thousands,
+    )
+
+    plan = compile_parse_plan(config, None, "xlsx")
+
+    assert (plan.decimal_separator, plan.thousands_separator) == expected
+
+
+@pytest.mark.parametrize(
     ("configured_locale", "detected_locale", "expected_separators"),
     [
         ("fr_FR", "de_DE", (",", " ")),
@@ -368,117 +428,43 @@ def test_explicit_locale_overrides_detected_locale(
     assert effective.infer_column_locale is (configured_locale is None)
 
 
-class _RecordingRegistry:
-    def __init__(self) -> None:
-        self.options: ParseOptions | None = None
-        self.format_type: str | None = None
-
-    def parse(
-        self,
-        _source: object,
-        *,
-        sheet: str | None,
-        options: ParseOptions,
-        format_type: str,
-    ) -> pd.DataFrame:
-        assert sheet == "Data"
-        self.options = options
-        self.format_type = format_type
-        return pd.DataFrame({"Raw Value": [" 1 "]})
-
-
-def _parse_with_recording_registry(
-    config: SheetConfig,
-    *,
-    format_type: str = "xlsx",
-    structure: StructureInfo | None = None,
-) -> tuple[pd.DataFrame, ParseOptions]:
-    workbook = object.__new__(MessyWorkbook)
-    registry = _RecordingRegistry()
-    workbook._sheet_config = config
-    workbook._format_info = SimpleNamespace(format_type=format_type)
-    workbook._registry = registry
-    workbook._source_handle = SourceHandle(Path(f"input.{format_type}"))
-    if structure is not None:
-        workbook._analyze_structure = lambda _sheet, _config=None: structure  # type: ignore[method-assign]
-
-    result = workbook._parse_sheet("Data", config)
-
-    assert registry.options is not None
-    return result, registry.options
-
-
-@pytest.mark.parametrize("evaluate_formulas", [True, False])
-def test_formula_value_mode_maps_directly_to_backend_data_only(
-    evaluate_formulas: bool,
-) -> None:
-    config = SheetConfig(
-        auto_detect=False,
-        evaluate_formulas=evaluate_formulas,
-        normalize=False,
-        sanitize_column_names=False,
-    )
-
-    _, options = _parse_with_recording_registry(config)
-
-    assert options.data_only is evaluate_formulas
-
-
 @pytest.mark.parametrize(
-    ("config", "structure", "expected_merge", "expected_ignore_hidden"),
+    ("config", "structure", "expected_merge", "expected_ignore_hidden", "expected_dims"),
     [
-        pytest.param(
-            SheetConfig(
-                merge_strategy="fill",
-                include_hidden=False,
-                normalize=False,
-                sanitize_column_names=False,
-            ),
+        (
+            SheetConfig(merge_strategy="fill", include_hidden=False),
             _structure(merged_ranges=[], hidden_rows=[], hidden_columns=[]),
             "skip",
             False,
-            id="clean-structure-enables-fast-backend-hints",
+            None,
         ),
-        pytest.param(
-            SheetConfig(
-                merge_strategy="first_only",
-                include_hidden=False,
-                normalize=False,
-                sanitize_column_names=False,
-            ),
-            _structure(
-                merged_ranges=[(1, 1, 1, 2)],
-                hidden_rows=[7],
-                hidden_columns=[3],
-            ),
+        (
+            SheetConfig(merge_strategy="first_only", include_hidden=False),
+            _structure(merged_ranges=[(1, 1, 1, 2)], hidden_rows=[7], hidden_columns=[3]),
             MergeStrategy.FIRST_ONLY,
             True,
-            id="complex-structure-preserves-openpyxl-hints",
+            ((7,), (3,)),
         ),
-        pytest.param(
-            SheetConfig(
-                merge_strategy="fill",
-                include_hidden=True,
-                normalize=False,
-                sanitize_column_names=False,
-            ),
+        (
+            SheetConfig(merge_strategy="fill", include_hidden=True),
             _structure(merged_ranges=[(1, 1, 1, 2)], hidden_rows=[7]),
             MergeStrategy.FILL,
             False,
-            id="caller-includes-hidden-content",
+            None,
         ),
     ],
 )
-def test_backend_merge_and_hidden_decision_matrix(
+def test_merge_and_hidden_dimension_projection(
     config: SheetConfig,
     structure: StructureInfo,
-    expected_merge: str,
+    expected_merge: MergeStrategy | str,
     expected_ignore_hidden: bool,
+    expected_dims: tuple[tuple[int, ...], tuple[int, ...]] | None,
 ) -> None:
-    _, options = _parse_with_recording_registry(config, structure=structure)
-
-    assert options.merge_strategy == expected_merge
-    assert options.ignore_hidden is expected_ignore_hidden
+    plan = _compile_with_structure(config, structure)
+    assert plan.merge_strategy == expected_merge
+    assert plan.ignore_hidden is expected_ignore_hidden
+    assert plan.hidden_dimensions == expected_dims
 
 
 @pytest.mark.parametrize(
@@ -496,185 +482,36 @@ def test_text_header_detection_hint_is_format_scoped(
     auto_detect: bool,
     expected: bool,
 ) -> None:
-    config = SheetConfig(
-        auto_detect=auto_detect,
-        normalize=False,
-        sanitize_column_names=False,
+    plan = compile_parse_plan(SheetConfig(auto_detect=auto_detect), None, format_type)
+    assert plan.auto_detect_header is expected
+
+
+@pytest.mark.parametrize("evaluate_formulas", [True, False])
+def test_evaluate_formulas_maps_to_data_only(evaluate_formulas: bool) -> None:
+    plan = compile_parse_plan(
+        SheetConfig(auto_detect=False, evaluate_formulas=evaluate_formulas), None, "xlsx"
     )
-
-    _, options = _parse_with_recording_registry(config, format_type=format_type)
-
-    assert options.auto_detect_header is expected
-
-
-def test_legacy_csv_manual_mode_still_enables_automatic_header_hint() -> None:
-    config = SheetConfig(
-        auto_detect=True,
-        header_detection_mode="manual",
-        normalize=False,
-        sanitize_column_names=False,
-    )
-
-    _, options = _parse_with_recording_registry(config, format_type="csv")
-
-    # This is current behavior; unifying header policy is deferred to S09.
-    assert options.auto_detect_header is True
-
-
-def test_parse_options_receive_effective_structure_rows_and_user_range() -> None:
-    config = SheetConfig(
-        header_detection_mode="auto",
-        skip_footer=4,
-        cell_range="B2:D10",
-        normalize=False,
-        sanitize_column_names=False,
-    )
-
-    _, options = _parse_with_recording_registry(config, structure=_structure())
-
-    assert (options.skip_rows, options.header_rows, options.skip_footer) == (3, 2, 4)
-    assert options.cell_range == "B2:D10"
-
-
-class _RecordingPipeline:
-    instances: ClassVar[list[_RecordingPipeline]] = []
-
-    def __init__(
-        self,
-        decimal_separator: str | None = None,
-        thousands_separator: str | None = None,
-        extra_missing_values: list[str] | None = None,
-        preserve_linebreaks: bool = False,
-        use_extended_missing_list: bool = False,
-        preserve_types: bool = True,
-        *,
-        infer_column_locale: bool = False,
-    ) -> None:
-        self.init_options = {
-            "decimal_separator": decimal_separator,
-            "thousands_separator": thousands_separator,
-            "extra_missing_values": extra_missing_values,
-            "preserve_linebreaks": preserve_linebreaks,
-            "use_extended_missing_list": use_extended_missing_list,
-            "preserve_types": preserve_types,
-        }
-        self.semantic_hints: dict[str, str] | None = None
-        self.infer_column_locale = infer_column_locale
-        self.skip_steps: list[str] | None = None
-        type(self).instances.append(self)
-
-    def normalize(
-        self,
-        df: pd.DataFrame,
-        semantic_hints: dict[str, str] | None = None,
-        skip_steps: list[str] | None = None,
-    ) -> pd.DataFrame:
-        self.semantic_hints = semantic_hints
-        self.skip_steps = skip_steps
-        return df.copy()
-
-
-def _capture_pipeline(
-    monkeypatch: pytest.MonkeyPatch,
-    config: SheetConfig,
-    *,
-    structure: StructureInfo | None = None,
-) -> _RecordingPipeline:
-    _RecordingPipeline.instances = []
-    monkeypatch.setattr(workbook_module, "NormalizationPipeline", _RecordingPipeline)
-
-    _parse_with_recording_registry(config, structure=structure)
-
-    assert len(_RecordingPipeline.instances) == 1
-    return _RecordingPipeline.instances[0]
-
-
-@pytest.mark.parametrize(
-    ("config", "structure", "expected_separators"),
-    [
-        pytest.param(
-            SheetConfig(auto_detect=False, locale="en_US", sanitize_column_names=False),
-            None,
-            (".", ","),
-            id="english-locale",
-        ),
-        pytest.param(
-            SheetConfig(auto_detect=False, locale="de_DE", sanitize_column_names=False),
-            None,
-            (",", "."),
-            id="german-locale",
-        ),
-        pytest.param(
-            SheetConfig(auto_detect=False, locale="fr_FR", sanitize_column_names=False),
-            None,
-            (",", " "),
-            id="french-locale",
-        ),
-        pytest.param(
-            SheetConfig(auto_detect=False, locale="de_CH", sanitize_column_names=False),
-            None,
-            (".", "'"),
-            id="swiss-german-locale",
-        ),
-        pytest.param(
-            SheetConfig(
-                auto_detect=False,
-                locale="de_DE",
-                decimal_separator=".",
-                thousands_separator="_",
-                sanitize_column_names=False,
-            ),
-            None,
-            (".", "_"),
-            id="explicit-separators-win",
-        ),
-        pytest.param(
-            SheetConfig(locale=None, sanitize_column_names=False),
-            _structure(detected_locale="de_DE"),
-            (",", "."),
-            id="detected-locale-fills-missing-locale",
-        ),
-        pytest.param(
-            SheetConfig(auto_detect=False, locale="auto", sanitize_column_names=False),
-            None,
-            (None, None),
-            id="auto-locale-defers-to-normalizer",
-        ),
-    ],
-)
-def test_normalization_locale_separator_decisions(
-    monkeypatch: pytest.MonkeyPatch,
-    config: SheetConfig,
-    structure: StructureInfo | None,
-    expected_separators: tuple[str | None, str | None],
-) -> None:
-    pipeline = _capture_pipeline(monkeypatch, config, structure=structure)
-
-    assert (
-        pipeline.init_options["decimal_separator"],
-        pipeline.init_options["thousands_separator"],
-    ) == expected_separators
-    assert pipeline.infer_column_locale is (structure is not None)
+    assert plan.data_only is evaluate_formulas
+    assert plan.to_parse_options().data_only is evaluate_formulas
 
 
 @pytest.mark.parametrize(
     ("disabled", "expected_skip_steps"),
     [
-        (set(), []),
-        ({"whitespace"}, ["whitespace"]),
-        ({"numbers"}, ["numbers"]),
-        ({"dates"}, ["dates"]),
-        ({"type_coercion"}, ["type_coercion"]),
+        (set(), ()),
+        ({"whitespace"}, ("whitespace",)),
+        ({"numbers"}, ("numbers",)),
+        ({"dates"}, ("dates",)),
+        ({"type_coercion"}, ("type_coercion",)),
         (
             {"whitespace", "numbers", "dates", "type_coercion"},
-            ["whitespace", "numbers", "dates", "type_coercion"],
+            ("whitespace", "numbers", "dates", "type_coercion"),
         ),
     ],
 )
-def test_normalization_toggle_decision_matrix(
-    monkeypatch: pytest.MonkeyPatch,
+def test_normalization_toggle_projection(
     disabled: set[str],
-    expected_skip_steps: list[str],
+    expected_skip_steps: tuple[str, ...],
 ) -> None:
     config = SheetConfig(
         auto_detect=False,
@@ -682,156 +519,21 @@ def test_normalization_toggle_decision_matrix(
         normalize_numbers="numbers" not in disabled,
         normalize_dates="dates" not in disabled,
         ensure_type_consistency="type_coercion" not in disabled,
-        type_hints={"Raw Value": "currency"},
-        use_extended_missing_list=True,
-        preserve_types=False,
-        sanitize_column_names=False,
+        type_hints={"code": "STRING", "amount": "INTEGER"},
+        locale="de_DE",
     )
+    plan = compile_parse_plan(config, None, "csv")
+    assert plan.skip_normalization_steps == expected_skip_steps
 
-    pipeline = _capture_pipeline(monkeypatch, config)
-
-    assert pipeline.skip_steps == expected_skip_steps
-    assert pipeline.semantic_hints == {"Raw Value": "currency"}
-    assert pipeline.semantic_hints is not config.type_hints
-    assert pipeline.init_options["use_extended_missing_list"] is True
-    assert pipeline.init_options["preserve_types"] is False
-
-
-def test_master_normalization_switch_bypasses_pipeline(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    class ForbiddenPipeline:
-        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
-            raise AssertionError("normalization pipeline must not be constructed")
-
-    monkeypatch.setattr(workbook_module, "NormalizationPipeline", ForbiddenPipeline)
-    config = SheetConfig(
-        auto_detect=False,
-        normalize=False,
-        sanitize_column_names=False,
-        column_renames={"Raw Value": "renamed"},
-    )
-
-    result, _ = _parse_with_recording_registry(config)
-
-    assert list(result.columns) == ["renamed"]
-
-
-def test_legacy_normalize_false_bypasses_row_drop_rules() -> None:
-    config = SheetConfig(
-        auto_detect=False,
-        normalize=False,
-        sanitize_column_names=False,
-        drop_regex=r"\b1\b",
-        drop_conditions=[{"column": "Raw Value", "value": " 1 "}],
-    )
-
-    result, _ = _parse_with_recording_registry(config)
-
-    # Row filters currently live after the normalization early return. Moving
-    # them is a behavior decision deferred to the normalization slice (S15).
-    assert result["Raw Value"].tolist() == [" 1 "]
-
-
-def test_parse_decisions_do_not_mutate_config_or_structure() -> None:
-    config = SheetConfig(
-        header_detection_mode="auto",
-        type_hints={"Raw Value": "number"},
-        column_renames={"Raw Value": "value"},
-        drop_conditions=[{"column": "Raw Value", "value": "TOTAL"}],
-        header_patterns=["value"],
-        sanitize_column_names=False,
-    )
-    structure = _structure(
-        merged_ranges=[(1, 1, 1, 2)],
-        hidden_rows=[2, 9],
-        hidden_columns=[3],
-        table_ranges=[{"start_row": 1, "end_row": 10}],
-    )
-    config_before = deepcopy(config)
-    structure_before = deepcopy(structure)
-
-    _parse_with_recording_registry(config, structure=structure)
-
-    assert config == config_before
-    assert structure == structure_before
-
-
-def test_sheet_structure_honors_workbook_header_patterns(tmp_path: Path) -> None:
-    path = tmp_path / "sheet-patterns.xlsx"
-    source = openpyxl.Workbook()
-    sheet = source.active
-    sheet.title = "Data"
-    sheet.append(["First field", "Second field", "Third field"])
-    sheet.append([1, 2, 3])
-    source.save(path)
-    source.close()
-
-    config = SheetConfig(header_patterns=[r"first field", r"second field", r"third field"])
-    with MessyWorkbook(path, sheet_config=config) as workbook:
-        workbook_structure = workbook.get_structure("Data")
-        sheet_structure = workbook.get_sheet("Data").structure
-
-    assert workbook_structure.header_confidence > 0.8
-    assert sheet_structure == workbook_structure
-
-
-def test_table_without_explicit_config_inherits_workbook_config(tmp_path: Path) -> None:
-    path = tmp_path / "table-config.xlsx"
-    source = openpyxl.Workbook()
-    sheet = source.active
-    sheet.title = "Data"
-    sheet.append(["Raw Column", "Other Column"])
-    sheet.append(["  padded  ", 1])
-    sheet.append(["plain", 2])
-    source.save(path)
-    source.close()
-
-    config = SheetConfig(
-        auto_detect=False,
-        normalize=False,
-        sanitize_column_names=False,
-    )
-    with MessyWorkbook(path, sheet_config=config) as workbook:
-        expected = workbook.to_dataframe("Data")
-        table = workbook.get_sheet("Data").tables[0]
-        actual = table.to_dataframe()
-
-    assert_frame_equal(actual, expected)
-
-
-def test_each_detected_table_extracts_its_own_rows(tmp_path: Path) -> None:
-    path = tmp_path / "two-tables.xlsx"
-    source = openpyxl.Workbook()
-    sheet = source.active
-    sheet.title = "Data"
-    sheet.append(["First Item", "First Value"])
-    sheet.append(["Alpha", 1])
-    sheet.append(["Beta", 2])
-    sheet.append([])
-    sheet.append([])
-    sheet.append(["Second Item", "Second Value"])
-    sheet.append(["Gamma", 3])
-    sheet.append(["Delta", 4])
-    source.save(path)
-    source.close()
-
-    with MessyWorkbook(path) as workbook:
-        tables = workbook.get_sheet("Data").tables
-        frames = [table.to_dataframe() for table in tables]
-
-    assert len(frames) == 2
-    assert [frame.empty for frame in frames] == [False, False]
-    assert frames[0].iloc[:, 0].tolist() == ["Alpha", "Beta"]
-    assert frames[1].iloc[:, 0].tolist() == ["Gamma", "Delta"]
+    options = plan.to_parse_options()
+    assert options.infer_csv_numbers is ("numbers" not in disabled)
+    assert options._csv_grouped_dots is ("numbers" not in disabled)
+    assert options.csv_text_columns == ("code",)
+    assert options._csv_hint_names == ("code", "amount")
 
 
 def test_compiled_parse_plan_is_frozen_and_slotted() -> None:
-    plan = compile_parse_plan(
-        SheetConfig(auto_detect=False),
-        None,
-        "xlsx",
-    )
+    plan = compile_parse_plan(SheetConfig(auto_detect=False), None, "xlsx")
 
     assert isinstance(plan, ParsePlan)
     assert "__slots__" in ParsePlan.__dict__
@@ -998,31 +700,88 @@ def test_compile_parse_plan_treats_enums_and_raw_strings_equally() -> None:
     )
 
 
-@pytest.mark.parametrize(
-    ("locale", "decimal", "thousands", "expected"),
-    [
-        ("de_DE", None, None, (",", ".")),
-        ("de_DE", "!", None, ("!", None)),
-        ("de_DE", None, "_", (None, "_")),
-        ("auto", None, None, (None, None)),
-    ],
-)
-def test_compile_parse_plan_partial_separator_and_auto_locale_policy(
-    locale: str,
-    decimal: str | None,
-    thousands: str | None,
-    expected: tuple[str | None, str | None],
-) -> None:
-    config = SheetConfig(
-        auto_detect=False,
-        locale=locale,
-        decimal_separator=decimal,
-        thousands_separator=thousands,
+def test_resolve_table_config_handles_hidden_rows_and_empty_error() -> None:
+    table = TableInfo(
+        start_row=5,
+        end_row=12,
+        start_col=2,
+        end_col=4,
+        has_header=True,
+        header_row=7,
+        confidence=0.95,
     )
+    structure = _structure(hidden_rows=[5, 8])
 
-    plan = compile_parse_plan(config, None, "xlsx")
+    resolved = resolve_table_config(SheetConfig(include_hidden=False), structure, table)
+    assert resolved.cell_range == "B7:D12"
+    assert resolved.skip_rows == 0
+    assert resolved.header_rows == 1
+    assert resolved.auto_detect is False
+    assert resolved.header_detection_mode == HeaderDetectionMode.MANUAL
 
-    assert (plan.decimal_separator, plan.thousands_separator) == expected
+    manual = resolve_table_config(
+        SheetConfig(auto_detect=False, skip_rows=1, header_rows=0, include_hidden=False),
+        structure,
+        table,
+    )
+    # Row 5 is hidden, so skipping 1 visible row jumps to physical row 7.
+    assert manual.cell_range == "B7:D12"
+    assert manual.header_rows == 0
+
+    with pytest.raises(StructureError, match="No rows remain in the selected table"):
+        resolve_table_config(
+            SheetConfig(auto_detect=False, skip_rows=20),
+            structure,
+            table,
+        )
+
+
+def test_resolve_empty_selection_paths() -> None:
+    # No-op when structure is absent or skip_footer is zero.
+    plain = compile_parse_plan(SheetConfig(auto_detect=False), None, "xlsx")
+    assert resolve_empty_selection(SheetConfig(auto_detect=False), None, plain) == (plain, None)
+
+    # Predictably empty first table (title-only block followed by a confident second table)
+    # returns the fallback immediately with no second retry.
+    structure = _structure(
+        data_end_row=15,
+        header_row=1,
+        header_rows_count=1,
+        suggested_skip_footer=1,
+        num_tables=2,
+        table_ranges=[
+            {"start_row": 1, "end_row": 1, "header_row": 1, "confidence": 0.9},
+            {"start_row": 4, "end_row": 15, "header_row": 4, "confidence": 0.95},
+        ],
+    )
+    cfg = SheetConfig()
+    plan = compile_parse_plan(cfg, structure, "xlsx")
+    primary, fallback = resolve_empty_selection(cfg, structure, plan)
+    assert fallback is None
+    assert primary.skip_rows == 3
+    assert primary.header_rows == 1
+    assert primary.skip_footer == 0
+    assert primary.max_rows == 10  # rows 5..14 (trailing suggested footer row 15 trimmed)
+
+    # Non-empty first table with second table candidate returns (bounded_primary, bounded_fallback).
+    two_tables = _structure(
+        data_end_row=20,
+        header_row=1,
+        header_rows_count=1,
+        suggested_skip_footer=0,
+        num_tables=2,
+        table_ranges=[
+            {"start_row": 1, "end_row": 6, "header_row": 1, "confidence": 0.9},
+            {"start_row": 10, "end_row": 20, "header_row": 10, "confidence": 0.95},
+        ],
+    )
+    plan2 = compile_parse_plan(cfg, two_tables, "xlsx")
+    primary2, fallback2 = resolve_empty_selection(cfg, two_tables, plan2)
+    assert primary2.max_rows == 5
+    assert fallback2 is not None
+    assert fallback2.skip_rows == 9
+    assert fallback2.header_rows == 1
+    assert fallback2.skip_footer == 0
 
 
 def test_every_sheet_config_field_has_an_explicit_parse_plan_disposition() -> None:

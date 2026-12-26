@@ -152,3 +152,125 @@ def test_evaluated_formula_can_change_the_result_type(formula_book, monkeypatch)
         assert book.get_cell_by_ref("Orders!D2").is_error
         number = book.get_cell_by_ref("Orders!E2")
         assert not number.is_error and number.value == 17 and number.data_type == "number"
+
+
+def test_all_seven_excel_error_codes_distinguished_from_literal_strings():
+    """All 7 OOXML t='e' cached error tokens set is_error and read as NaN, unlike literal strings."""
+    errors = ["#DIV/0!", "#REF!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!"]
+    rows_xml = [
+        '<row r="1">'
+        '<c r="A1" t="inlineStr"><is><t>Code</t></is></c>'
+        '<c r="B1" t="inlineStr"><is><t>ErrorCell</t></is></c>'
+        '<c r="C1" t="inlineStr"><is><t>LiteralCell</t></is></c>'
+        "</row>"
+    ]
+    for idx, token in enumerate(errors, start=2):
+        rows_xml.append(
+            f'<row r="{idx}">'
+            f'<c r="A{idx}" t="inlineStr"><is><t>case_{idx}</t></is></c>'
+            f'<c r="B{idx}" t="e"><f>ERR()</f><v>{token}</v></c>'
+            f'<c r="C{idx}" t="str"><f>&quot;{token}&quot;</f><v>{token}</v></c>'
+            f"</row>"
+        )
+    sheet_xml = (
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        f'<dimension ref="A1:C{len(errors) + 1}"/><sheetData>{"".join(rows_xml)}</sheetData>'
+        "</worksheet>"
+    )
+    template, result = BytesIO(), BytesIO()
+    book = openpyxl.Workbook()
+    book.save(template)
+    book.close()
+    with ZipFile(template) as src, ZipFile(result, "w") as dst:
+        for part in src.namelist():
+            dst.writestr(part, sheet_xml if part == "xl/worksheets/sheet1.xml" else src.read(part))
+    result.seek(0)
+
+    with MessyWorkbook(
+        result, formula_config=FormulaConfig(mode=FormulaEvaluationMode.CACHED_ONLY)
+    ) as wb:
+        for idx, token in enumerate(errors, start=2):
+            err_cell = wb.get_cell("Sheet", idx, 2)
+            lit_cell = wb.get_cell("Sheet", idx, 3)
+            assert err_cell.is_error is True
+            assert err_cell.value == token
+            assert err_cell.formula == "=ERR()"
+            assert lit_cell.is_error is False
+            assert lit_cell.value == token
+            assert lit_cell.data_type == "text"
+        df = wb.to_dataframe(config=SheetConfig(auto_detect=False, normalize=False))
+    assert df["error_cell"].isna().all()
+    assert df["literal_cell"].tolist() == errors
+
+
+def test_2d_shared_formula_and_cached_date_formula_result():
+    """2D shared formulas translate across both rows and columns; cached date formulas yield datetimes."""
+    from datetime import datetime
+
+    # 45702 = 2025-02-14 in 1900 Excel serial calendar
+    template, result = BytesIO(), BytesIO()
+    book = openpyxl.Workbook()
+    ws = book.active
+    ws["A1"] = "DateCol"
+    ws["A2"] = datetime(2025, 2, 14)
+    ws["A2"].number_format = "yyyy-mm-dd"
+    book.save(template)
+    book.close()
+
+    # Read style index used for A2 so our cached date formula reuses the exact date style
+    with ZipFile(template) as src:
+        orig_xml = src.read("xl/worksheets/sheet1.xml").decode()
+    import re
+
+    style_match = re.search(r'<c r="A2" s="(\d+)"', orig_xml)
+    assert style_match is not None
+    date_style = style_match.group(1)
+
+    custom_xml = (
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<dimension ref="A1:D4"/><sheetData>'
+        '<row r="1">'
+        '<c r="A1" t="inlineStr"><is><t>DateCol</t></is></c>'
+        '<c r="B1" t="inlineStr"><is><t>C1</t></is></c>'
+        '<c r="C1" t="inlineStr"><is><t>C2</t></is></c>'
+        '<c r="D1" t="inlineStr"><is><t>C3</t></is></c>'
+        "</row>"
+        f'<row r="2">'
+        f'<c r="A2" s="{date_style}"><f>DATE(2025,2,14)</f><v>45702</v></c>'
+        f'<c r="B2"><f t="shared" ref="B2:D4" si="0">A2+1</f><v>10</v></c>'
+        f'<c r="C2"><f t="shared" si="0"/><v>20</v></c>'
+        f'<c r="D2"><f t="shared" si="0"/><v>30</v></c>'
+        f"</row>"
+        f'<row r="3">'
+        f'<c r="B3"><f t="shared" si="0"/><v>40</v></c>'
+        f'<c r="C3"><f t="shared" si="0"/><v>50</v></c>'
+        f'<c r="D3"><f t="shared" si="0"/><v>60</v></c>'
+        f"</row>"
+        f'<row r="4">'
+        f'<c r="B4"><f t="shared" si="0"/><v>70</v></c>'
+        f'<c r="C4"><f t="shared" si="0"/><v>80</v></c>'
+        f'<c r="D4"><f t="shared" si="0"/><v>90</v></c>'
+        f"</row>"
+        "</sheetData></worksheet>"
+    )
+    with ZipFile(template) as src, ZipFile(result, "w") as dst:
+        for part in src.namelist():
+            dst.writestr(part, custom_xml if part == "xl/worksheets/sheet1.xml" else src.read(part))
+    result.seek(0)
+
+    with MessyWorkbook(
+        result, formula_config=FormulaConfig(mode=FormulaEvaluationMode.CACHED_ONLY)
+    ) as wb:
+        date_cell = wb.get_cell("Sheet", 2, 1)
+        assert date_cell.formula == "=DATE(2025,2,14)"
+        assert date_cell.value == datetime(2025, 2, 14)
+
+        assert wb.get_cell("Sheet", 2, 2).formula == "=A2+1"
+        assert wb.get_cell("Sheet", 2, 4).formula == "=C2+1"
+        assert wb.get_cell("Sheet", 4, 2).formula == "=A4+1"
+        assert wb.get_cell("Sheet", 4, 4).formula == "=C4+1"
+        assert wb.get_cell("Sheet", 4, 4).value == 90
+
+        df = wb.to_dataframe(config=SheetConfig(auto_detect=False, normalize=False))
+    assert df["date_col"].iloc[0] == datetime(2025, 2, 14)
+    assert df["c3"].tolist() == [30, 60, 90]

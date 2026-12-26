@@ -119,7 +119,48 @@ def test_batched_limits_headers_and_custom_nulls(
     labels = [["col_0", "col_1"], ["Order", "Product"], ["Order__ID", "Product__Name"]][header_rows]
     actual = XLSXHandler().parse(source, "Sheet", options)
     expected = [[code, None if name == "Product" else name] for code, name in rows[:max_rows]]
-    pd.testing.assert_frame_equal(actual, pd.DataFrame(expected, columns=labels))
+    pd.testing.assert_frame_equal(actual, pd.DataFrame(expected, columns=labels), check_exact=True)
+
+
+@pytest.mark.parametrize("width", [1, 2])
+def test_batched_all_columns_changed_across_batches(literal_workbook, small_batches, width):
+    """When every column changes dtype across batches, re-inference still reconstructs exact data."""
+    headers = [f"Col{i}" for i in range(width)]
+    rows = [[n + i for i in range(width)] for n in range(10)]
+    rows.append([None for _ in range(width)])
+    rows.append([f"late-{i}" for i in range(width)])
+    source = literal_workbook([headers, *rows])
+    actual = XLSXHandler().parse(source, "Sheet", ParseOptions())
+    pd.testing.assert_frame_equal(actual, pd.DataFrame(rows, columns=headers), check_exact=True)
+    assert type(actual.iat[0, 0]) is int
+    assert actual.iat[-2, 0] is None
+    assert actual.iat[-1, 0] == "late-0"
+
+
+@pytest.mark.parametrize("strategy", ["fill", "first_only", "skip"])
+def test_tall_sheet_with_merge_spanning_batch_boundary(small_batches, strategy):
+    """Tall sheet with merged cells across batch boundaries preserves merge semantics."""
+    import openpyxl
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["Group", "Row"])
+    for n in range(1, 18):
+        ws.append(["SpanA" if n == 1 else None, n])
+    ws.merge_cells("A2:A15")
+    buf = BytesIO()
+    wb.save(buf)
+    wb.close()
+    buf.seek(0)
+
+    actual = XLSXHandler().parse(buf, "Sheet", ParseOptions(merge_strategy=strategy))
+    assert actual["Row"].tolist() == list(range(1, 18))
+    if strategy == "fill":
+        assert actual["Group"].iloc[:14].tolist() == ["SpanA"] * 14
+    else:
+        assert actual["Group"].iloc[0] == "SpanA"
+        assert actual["Group"].iloc[1:14].isna().all()
+    assert actual["Group"].iloc[14:].isna().all()
 
 
 @pytest.mark.parametrize("number", [2**53 + 1, -(2**53 + 3), 2**63 + 7])

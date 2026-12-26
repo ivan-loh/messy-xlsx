@@ -1,124 +1,22 @@
-"""Tests for LRUCache and StructureCache."""
+"""Contract and concurrency tests for LRUCache and StructureCache."""
 
+from __future__ import annotations
+
+import io
 import os
+import shutil
+from concurrent.futures import ThreadPoolExecutor
 
-import openpyxl
+import pytest
 
 from messy_xlsx.cache import LRUCache, StructureCache
+from messy_xlsx.detection import StructureAnalyzer
 from messy_xlsx.models import StructureInfo
 
-# ============================================================================
-# LRUCache Tests
-# ============================================================================
+pytestmark = pytest.mark.contract
 
 
-class TestLRUCache:
-    """Test generic LRU cache."""
-
-    def test_basic_get_put(self):
-        cache: LRUCache[str] = LRUCache(maxsize=10)
-        cache.put("a", "value_a")
-        assert cache.get("a") == "value_a"
-
-    def test_get_missing_key_returns_none(self):
-        cache: LRUCache[str] = LRUCache(maxsize=10)
-        assert cache.get("nonexistent") is None
-
-    def test_eviction_at_maxsize(self):
-        cache: LRUCache[int] = LRUCache(maxsize=3)
-        cache.put("a", 1)
-        cache.put("b", 2)
-        cache.put("c", 3)
-        # Adding a 4th should evict "a" (least recently used)
-        cache.put("d", 4)
-        assert cache.get("a") is None
-        assert cache.get("b") == 2
-        assert cache.get("c") == 3
-        assert cache.get("d") == 4
-
-    def test_access_order_updates_on_get(self):
-        cache: LRUCache[int] = LRUCache(maxsize=3)
-        cache.put("a", 1)
-        cache.put("b", 2)
-        cache.put("c", 3)
-        # Access "a" to move it to end (most recently used)
-        cache.get("a")
-        # Now "b" is least recently used
-        cache.put("d", 4)
-        assert cache.get("b") is None  # evicted
-        assert cache.get("a") == 1  # still present
-
-    def test_access_order_updates_on_put(self):
-        cache: LRUCache[int] = LRUCache(maxsize=3)
-        cache.put("a", 1)
-        cache.put("b", 2)
-        cache.put("c", 3)
-        # Update "a" to move it to end
-        cache.put("a", 10)
-        cache.put("d", 4)
-        assert cache.get("b") is None  # evicted
-        assert cache.get("a") == 10  # still present, updated value
-
-    def test_invalidate_existing_key(self):
-        cache: LRUCache[str] = LRUCache(maxsize=10)
-        cache.put("a", "value")
-        assert cache.invalidate("a") is True
-        assert cache.get("a") is None
-
-    def test_invalidate_missing_key(self):
-        cache: LRUCache[str] = LRUCache(maxsize=10)
-        assert cache.invalidate("nonexistent") is False
-
-    def test_invalidate_by_prefix(self):
-        cache: LRUCache[int] = LRUCache(maxsize=10)
-        cache.put("file1:sheet1", 1)
-        cache.put("file1:sheet2", 2)
-        cache.put("file2:sheet1", 3)
-        removed = cache.invalidate_prefix("file1:")
-        assert removed == 2
-        assert cache.get("file1:sheet1") is None
-        assert cache.get("file1:sheet2") is None
-        assert cache.get("file2:sheet1") == 3
-
-    def test_invalidate_prefix_no_match(self):
-        cache: LRUCache[int] = LRUCache(maxsize=10)
-        cache.put("a", 1)
-        removed = cache.invalidate_prefix("b")
-        assert removed == 0
-        assert cache.get("a") == 1
-
-    def test_len(self):
-        cache: LRUCache[int] = LRUCache(maxsize=10)
-        assert len(cache) == 0
-        cache.put("a", 1)
-        assert len(cache) == 1
-        cache.put("b", 2)
-        assert len(cache) == 2
-        cache.invalidate("a")
-        assert len(cache) == 1
-
-    def test_contains(self):
-        cache: LRUCache[str] = LRUCache(maxsize=10)
-        cache.put("a", "value")
-        assert "a" in cache
-        assert "b" not in cache
-
-    def test_clear(self):
-        cache: LRUCache[int] = LRUCache(maxsize=10)
-        cache.put("a", 1)
-        cache.put("b", 2)
-        cache.clear()
-        assert len(cache) == 0
-        assert cache.get("a") is None
-
-
-# ============================================================================
-# StructureCache Tests
-# ============================================================================
-
-
-def _make_structure_info(**kwargs):
-    """Create a minimal StructureInfo for testing."""
+def _make_structure_info(**kwargs) -> StructureInfo:
     defaults = {
         "data_start_row": 1,
         "data_end_row": 10,
@@ -132,165 +30,172 @@ def _make_structure_info(**kwargs):
     return StructureInfo(**defaults)
 
 
+class TestLRUCache:
+    """Core LRU eviction, recency, invalidation, and thread-safety invariants."""
+
+    def test_put_get_recency_and_eviction(self):
+        cache: LRUCache[int] = LRUCache(maxsize=3)
+        assert cache.get("missing") is None
+        assert len(cache) == 0
+
+        cache.put("a", 1)
+        cache.put("b", 2)
+        cache.put("c", 3)
+        assert "a" in cache and "z" not in cache
+        assert len(cache) == 3
+
+        # Touching 'a' via get() and 'b' via put() makes 'c' the LRU entry
+        assert cache.get("a") == 1
+        cache.put("b", 20)
+        cache.put("d", 4)
+        assert cache.get("c") is None
+        assert (cache.get("a"), cache.get("b"), cache.get("d")) == (1, 20, 4)
+
+    def test_invalidate_prefix_and_clear(self):
+        cache: LRUCache[int] = LRUCache(maxsize=10)
+        cache.put("file1:sheet1", 1)
+        cache.put("file1:sheet2", 2)
+        cache.put("file2:sheet1", 3)
+
+        assert cache.invalidate("missing") is False
+        assert cache.invalidate("file2:sheet1") is True
+        assert cache.get("file2:sheet1") is None
+
+        assert cache.invalidate_prefix("other:") == 0
+        assert cache.invalidate_prefix("file1:") == 2
+        assert len(cache) == 0
+
+        cache.put("x", 9)
+        cache.clear()
+        assert len(cache) == 0 and cache.get("x") is None
+
+    def test_thread_safe_concurrent_reads_writes_and_invalidations(self):
+        cache: LRUCache[int] = LRUCache(maxsize=16)
+
+        def worker(tid: int) -> None:
+            for i in range(60):
+                key = f"k{tid % 4}:{i % 20}"
+                cache.put(key, i)
+                _ = cache.get(key)
+                if i % 15 == 0:
+                    cache.invalidate_prefix(f"k{tid % 4}:")
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(worker, range(8)))
+        assert len(cache) <= 16
+
+
 class TestStructureCache:
-    """Test StructureCache with mtime-based invalidation."""
+    """Stat-keyed StructureCache invalidation, isolation, symlink, and stream-bypass contracts."""
 
-    def test_put_and_get(self, temp_dir):
-        """Basic put/get cycle with a real file."""
+    def test_put_get_sheet_variant_isolation_and_mtime_invalidation(self, tmp_path):
         cache = StructureCache(maxsize=10)
-        file_path = temp_dir / "test.xlsx"
-
-        # Create a real XLSX file
-        wb = openpyxl.Workbook()
-        wb.save(file_path)
-        wb.close()
-
-        info = _make_structure_info()
-        cache.put(file_path, "Sheet1", info)
-        assert cache.get(file_path, "Sheet1") == info
-
-    def test_get_returns_none_for_missing(self, temp_dir):
-        """Get should return None if key is not cached."""
-        cache = StructureCache(maxsize=10)
-        file_path = temp_dir / "test.xlsx"
-
-        wb = openpyxl.Workbook()
-        wb.save(file_path)
-        wb.close()
+        file_path = tmp_path / "book.xlsx"
+        file_path.write_bytes(b"placeholder-v1")
 
         assert cache.get(file_path, "Sheet1") is None
+        info1 = _make_structure_info(data_end_row=10, header_confidence=0.8)
+        info2 = _make_structure_info(data_end_row=20)
+        patterned = _make_structure_info(header_confidence=0.95)
 
-    def test_mtime_invalidation(self, temp_dir):
-        """Cache should miss after file is modified."""
-        cache = StructureCache(maxsize=10)
-        file_path = temp_dir / "test.xlsx"
+        cache.put(file_path, "Sheet1", info1, variant="")
+        cache.put(file_path, "Sheet2", info2, variant="")
+        cache.put(file_path, "Sheet1", patterned, variant="first field")
 
-        wb = openpyxl.Workbook()
-        wb.save(file_path)
-        wb.close()
+        assert cache.get(file_path, "Sheet1", variant="") == info1
+        assert cache.get(file_path, "Sheet2", variant="") == info2
+        assert cache.get(file_path, "Sheet1", variant="first field") == patterned
+        assert len(cache) == 3
 
-        info = _make_structure_info()
-        cache.put(file_path, "Sheet1", info)
-
-        assert cache.get(file_path, "Sheet1") == info
+        # Touching mtime invalidates without deleting unrelated keys
         stat = file_path.stat()
         os.utime(file_path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
         assert cache.get(file_path, "Sheet1") is None
 
-    def test_different_sheets_cached_separately(self, temp_dir):
-        """Different sheets of same file get independent cache entries."""
-        cache = StructureCache(maxsize=10)
-        file_path = temp_dir / "test.xlsx"
-
-        wb = openpyxl.Workbook()
-        wb.save(file_path)
-        wb.close()
-
-        info1 = _make_structure_info(data_end_row=10)
-        info2 = _make_structure_info(data_end_row=20)
-        cache.put(file_path, "Sheet1", info1)
-        cache.put(file_path, "Sheet2", info2)
-
-        assert cache.get(file_path, "Sheet1") == info1
-        assert cache.get(file_path, "Sheet2") == info2
-
-    def test_analysis_variants_cached_separately(self, temp_dir):
-        """Configuration-dependent analysis must not reuse another result."""
-        cache = StructureCache(maxsize=10)
-        file_path = temp_dir / "test.xlsx"
-
-        wb = openpyxl.Workbook()
-        wb.save(file_path)
-        wb.close()
-
-        plain = _make_structure_info(header_confidence=0.8)
-        patterned = _make_structure_info(header_confidence=0.95)
-        cache.put(file_path, "Sheet1", plain, variant="")
-        cache.put(file_path, "Sheet1", patterned, variant="first field")
-
-        assert cache.get(file_path, "Sheet1", variant="") == plain
-        assert cache.get(file_path, "Sheet1", variant="first field") == patterned
-
-    def test_invalidate_file(self, temp_dir):
-        """Invalidate should remove all entries for a file."""
-        cache = StructureCache(maxsize=10)
-        file_path = temp_dir / "test.xlsx"
-
-        wb = openpyxl.Workbook()
-        wb.save(file_path)
-        wb.close()
-
-        cache.put(file_path, "Sheet1", _make_structure_info())
-        cache.put(file_path, "Sheet2", _make_structure_info())
+        # invalidate() removes all historical versions for file_path while keeping siblings intact
+        sibling = tmp_path / "book.xlsx.bak"
+        sibling.write_bytes(b"sibling")
+        cache.put(sibling, "Sheet1", info1)
         removed = cache.invalidate(file_path)
-        assert removed == 2
-        assert cache.get(file_path, "Sheet1") is None
-        assert cache.get(file_path, "Sheet2") is None
+        assert removed == 3
+        assert cache.get(sibling, "Sheet1") == info1
 
-    def test_get_nonexistent_file_returns_none(self, tmp_path):
-        """Get on a file that doesn't exist should return None."""
-        cache = StructureCache(maxsize=10)
-        result = cache.get(tmp_path / "absent.xlsx", "Sheet1")
-        assert result is None
-
-    def test_put_nonexistent_file_is_noop(self, tmp_path):
-        """Put on a file that doesn't exist should silently do nothing."""
-        cache = StructureCache(maxsize=10)
-        cache.put(tmp_path / "absent.xlsx", "Sheet1", _make_structure_info())
-        assert len(cache) == 0
-
-    def test_len(self, temp_dir):
-        cache = StructureCache(maxsize=10)
-        file_path = temp_dir / "test.xlsx"
-
-        wb = openpyxl.Workbook()
-        wb.save(file_path)
-        wb.close()
-
-        assert len(cache) == 0
-        cache.put(file_path, "Sheet1", _make_structure_info())
-        assert len(cache) == 1
-
-    def test_clear(self, temp_dir):
-        cache = StructureCache(maxsize=10)
-        file_path = temp_dir / "test.xlsx"
-
-        wb = openpyxl.Workbook()
-        wb.save(file_path)
-        wb.close()
-
-        cache.put(file_path, "Sheet1", _make_structure_info())
         cache.clear()
         assert len(cache) == 0
 
+    def test_nonexistent_file_is_safe_noop(self, tmp_path):
+        cache = StructureCache(maxsize=10)
+        absent = tmp_path / "absent.xlsx"
+        assert cache.get(absent, "Sheet1") is None
+        cache.put(absent, "Sheet1", _make_structure_info())
+        assert len(cache) == 0
 
-def test_empty_cache_is_respected_and_can_be_disabled(sample_xlsx):
-    from messy_xlsx.detection import StructureAnalyzer
+    def test_symlink_and_relative_path_share_cache_entry(self, tmp_path):
+        cache = StructureCache(maxsize=10)
+        target = tmp_path / "real.xlsx"
+        target.write_bytes(b"content")
+        link = tmp_path / "alias.xlsx"
+        link.symlink_to(target)
 
-    cache = StructureCache(maxsize=0)
-    analyzer = StructureAnalyzer(cache)
-    assert analyzer.cache is cache
-    analyzer.analyze(sample_xlsx, "Data")
-    assert len(cache) == 0
+        info = _make_structure_info(data_end_row=42)
+        cache.put(target, "Data", info)
+        assert cache.get(link, "Data") == info
+        assert cache.invalidate(link) == 1
+        assert cache.get(target, "Data") is None
 
+    def test_cached_results_are_isolated_from_caller_mutation(self, tmp_path):
+        cache = StructureCache()
+        file_path = tmp_path / "isolated.xlsx"
+        file_path.write_bytes(b"v1")
 
-def test_cached_results_are_isolated_from_caller_mutation(sample_xlsx):
-    cache = StructureCache()
-    info = _make_structure_info(table_ranges=[{"end_row": 10}])
-    cache.put(sample_xlsx, "Data", info)
-    info.table_ranges[0]["end_row"] = 3
-    result = cache.get(sample_xlsx, "Data")
-    assert result.table_ranges == [{"end_row": 10}]
-    result.table_ranges.clear()
-    assert cache.get(sample_xlsx, "Data").table_ranges == [{"end_row": 10}]
+        info = _make_structure_info(table_ranges=[{"end_row": 10}])
+        cache.put(file_path, "Data", info)
+        info.table_ranges[0]["end_row"] = 3
 
+        result = cache.get(file_path, "Data")
+        assert result is not None and result.table_ranges == [{"end_row": 10}]
+        result.table_ranges.clear()
+        assert cache.get(file_path, "Data").table_ranges == [{"end_row": 10}]
 
-def test_file_replacement_with_preserved_timestamp_invalidates_cache(sample_xlsx):
-    import shutil
+    def test_file_replacement_with_preserved_timestamp_invalidates_cache(self, tmp_path):
+        cache = StructureCache()
+        file_path = tmp_path / "target.xlsx"
+        file_path.write_bytes(b"original-bytes")
+        cache.put(file_path, "Data", _make_structure_info())
 
-    cache = StructureCache()
-    cache.put(sample_xlsx, "Data", _make_structure_info())
-    replacement = sample_xlsx.with_suffix(".new")
-    shutil.copy2(sample_xlsx, replacement)
-    replacement.replace(sample_xlsx)
-    assert cache.get(sample_xlsx, "Data") is None
+        replacement = tmp_path / "target.new"
+        shutil.copy2(file_path, replacement)
+        replacement.replace(file_path)
+        assert cache.get(file_path, "Data") is None
+
+    def test_empty_cache_disabled_and_streams_never_pollute_cache(self, sample_xlsx):
+        disabled = StructureCache(maxsize=0)
+        analyzer = StructureAnalyzer(disabled)
+        assert analyzer.cache is disabled
+        analyzer.analyze(sample_xlsx, "Data")
+        assert len(disabled) == 0
+
+        enabled = StructureCache(maxsize=16)
+        stream_analyzer = StructureAnalyzer(enabled)
+        stream_analyzer.analyze(io.BytesIO(sample_xlsx.read_bytes()), "Data")
+        assert len(enabled) == 0
+
+    def test_concurrent_structure_cache_access(self, tmp_path):
+        cache = StructureCache(maxsize=32)
+        files = []
+        for i in range(4):
+            p = tmp_path / f"f{i}.xlsx"
+            p.write_bytes(f"data-{i}".encode())
+            files.append(p)
+
+        def worker(idx: int) -> None:
+            p = files[idx % len(files)]
+            info = _make_structure_info(data_end_row=10 + idx, table_ranges=[{"end_row": 10 + idx}])
+            cache.put(p, f"S{idx % 3}", info)
+            got = cache.get(p, f"S{idx % 3}")
+            if got is not None:
+                got.table_ranges.clear()
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(worker, range(40)))
+        assert len(cache) <= 32

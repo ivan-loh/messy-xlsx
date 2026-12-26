@@ -117,17 +117,17 @@ def _assert_raw_cells_match(sample_file, reference, limit):
 
 
 @pytest.mark.generated
-@pytest.mark.parametrize("api", [read_excel, analyze_structure])
-def test_malformed_workbook_requires_intact_sheet_data(malformed_file, api, tmp_path):
+def test_malformed_workbook_requires_intact_sheet_data(malformed_file, tmp_path):
     # Classify the defect from the package itself, independently of filenames
     # and the parser under test. A damaged manifest can leave all cells intact.
     manifest = "[Content_Types].xml"
     with ZipFile(malformed_file) as archive:
+        names_in_zip = set(archive.namelist())
         try:
             ElementTree.fromstring(archive.read(manifest))
         except ElementTree.ParseError:
             # Replace only the packaging metadata with a fresh manifest for
-            # the same number of sheets, then verify every saved cell.
+            # the same number of sheets, then verify every saved cell once.
             workbook = ElementTree.fromstring(archive.read("xl/workbook.xml"))
             sheets = workbook.findall("./{*}sheets/{*}sheet")
             assert sheets
@@ -151,16 +151,47 @@ def test_malformed_workbook_requires_intact_sheet_data(malformed_file, api, tmp_
                 original.close()
             _assert_raw_cells_match(malformed_file, reference, limit)
             for name in names:
-                actual, expected = api(malformed_file, name), api(reference, name)
-                if isinstance(expected, pd.DataFrame):
-                    pd.testing.assert_frame_equal(actual, expected, check_exact=True)
-                else:
-                    assert actual == expected
+                pd.testing.assert_frame_equal(
+                    read_excel(malformed_file, name), read_excel(reference, name), check_exact=True
+                )
+                assert analyze_structure(malformed_file, name) == analyze_structure(reference, name)
             return
 
-    with pytest.raises((FormatError, StructureError)) as raised:
-        api(malformed_file)
-    error = raised.value.to_dict()
-    assert error["message"]
-    assert error["error"] == type(raised.value).__name__
-    assert error["context"].get("sheet") or error["context"].get("file_path")
+    expected_error = FormatError if "xl/workbook.xml" not in names_in_zip else StructureError
+    for api in (read_excel, analyze_structure):
+        with pytest.raises(expected_error) as raised:
+            api(malformed_file)
+        error = raised.value.to_dict()
+        assert error["message"]
+        assert error["error"] == expected_error.__name__
+        assert error["context"].get("sheet") or error["context"].get("file_path")
+
+
+def test_key_committed_samples_match_golden_contracts():
+    """Lock exact sheet names, dimensions, and leading columns on flagship committed samples."""
+    root = Path(__file__).parent / "samples"
+
+    with MessyWorkbook(root / "financial_statements.xlsx") as book:
+        frames = book.to_dataframes()
+    assert [(name, df.shape, list(df.columns[:3])) for name, df in frames.items()] == [
+        ("Income Statement", (14, 6), ["line_item", "q1_2024", "q2_2024"]),
+        ("Balance Sheet", (19, 3), ["account", "amount", "category"]),
+        ("Cash Flow", (16, 3), ["category", "amount", "section"]),
+    ]
+
+    with MessyWorkbook(root / "expense_reports.xlsx") as book:
+        exp = book.to_dataframe("Reports")
+    assert exp.shape == (200, 9)
+    assert list(exp.columns[:4]) == [
+        "report_id",
+        "employee_name",
+        "department",
+        "submission_date",
+    ]
+
+    for filename, expected_end_row in [
+        ("customers.xlsx", 50001),
+        ("sales_transactions.xlsx", 100001),
+    ]:
+        info = analyze_structure(root / filename, "Sheet1")
+        assert (info.data_end_row, info.data_end_col, info.header_row) == (expected_end_row, 9, 1)

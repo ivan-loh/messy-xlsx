@@ -163,3 +163,52 @@ def test_hidden_banner_does_not_disable_a_visible_heading_or_a_separate_range():
     assert read_excel(source).to_dict("list") == {"region": ["A", "B"], "qty": [1, 2]}
     selection = read_excel(source, cell_range="A2:B4")
     assert selection.to_dict("list") == {"region": ["A", "B"], "qty": [1, 2]}
+
+
+@pytest.mark.parametrize("hidden", [False, True])
+@pytest.mark.parametrize("include_hidden", [False, True])
+def test_headers_use_physical_coordinates_before_visibility_filters(
+    tmp_path, hidden, include_hidden
+):
+    path = tmp_path / "visibility.xlsx"
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.append(["Inventory"])
+    sheet.append(["Department", "Quantity"])
+    sheet.append(["Sourcing", -10])
+    sheet.append(["Logistics", 0])
+    sheet.append(["Production", 33])
+    sheet.row_dimensions[1].hidden = hidden
+    sheet.row_dimensions[4].hidden = hidden
+    book.save(path)
+    book.close()
+
+    config = SheetConfig(include_hidden=include_hidden)
+    with MessyWorkbook(path, sheet_config=config) as workbook:
+        assert workbook.get_structure().header_row == 2
+        result = workbook.to_dataframe()
+    expected = [("Sourcing", -10), ("Logistics", 0), ("Production", 33)]
+    if hidden and not include_hidden:
+        del expected[1]
+    assert list(result.columns) == ["department", "quantity"]
+    assert list(result.itertuples(index=False, name=None)) == expected
+
+
+def test_hidden_columns_excluded_without_shifting_visible_headers(tmp_path):
+    """Hidden columns are excluded by default while preserving visible headers and data alignment."""
+    path = tmp_path / "hidden_cols.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["Region", "InternalNote", "Revenue"])
+    ws.append(["North", "secret-1", 100])
+    ws.append(["South", "secret-2", 250])
+    ws.column_dimensions["B"].hidden = True
+    wb.save(path)
+    wb.close()
+
+    assert read_excel(path).to_dict("list") == {"region": ["North", "South"], "revenue": [100, 250]}
+    assert read_excel(path, include_hidden=True).to_dict("list") == {
+        "region": ["North", "South"],
+        "internal_note": ["secret-1", "secret-2"],
+        "revenue": [100, 250],
+    }

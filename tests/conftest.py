@@ -3,6 +3,7 @@ Pytest configuration and fixtures for messy-xlsx tests.
 """
 
 import io
+import os
 import re
 import tempfile
 import xml.etree.ElementTree as ET
@@ -12,6 +13,40 @@ from xml.sax.saxutils import escape
 
 import openpyxl
 import pytest
+from hypothesis import HealthCheck, settings
+
+from messy_xlsx.cache import clear_cache
+
+settings.register_profile("dev", max_examples=50, deadline=None)
+settings.register_profile(
+    "ci",
+    max_examples=40,
+    deadline=None,
+    derandomize=True,
+    database=None,
+    print_blob=True,
+    suppress_health_check=[HealthCheck.too_slow],
+)
+settings.register_profile(
+    "nightly",
+    max_examples=250,
+    deadline=None,
+    derandomize=False,
+    database=None,
+    print_blob=True,
+    suppress_health_check=[HealthCheck.too_slow],
+)
+settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", "ci" if os.environ.get("CI") else "dev"))
+
+
+@pytest.fixture(autouse=True)
+def _isolate_structure_cache():
+    """Keep the process-global structure cache isolated between tests."""
+    clear_cache()
+    try:
+        yield
+    finally:
+        clear_cache()
 
 
 @pytest.fixture
@@ -188,27 +223,34 @@ def _set_formula_cache(path, cell_ref, formula, value):
     replacement_path = path.with_name(f"{path.stem}-cached{path.suffix}")
     spreadsheet_namespace = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
     qualified = f"{{{spreadsheet_namespace}}}"
+    previous_prefix = ET._namespace_map.get(spreadsheet_namespace)
     ET.register_namespace("", spreadsheet_namespace)
     replacement_made = False
 
-    with (
-        zipfile.ZipFile(path, "r") as source,
-        zipfile.ZipFile(replacement_path, "w") as target,
-    ):
-        for entry in source.infolist():
-            content = source.read(entry.filename)
-            if entry.filename == "xl/worksheets/sheet1.xml":
-                root = ET.fromstring(content)
-                cell = root.find(f".//{qualified}c[@r='{cell_ref}']")
-                formula_node = None if cell is None else cell.find(f"{qualified}f")
-                if formula_node is not None and formula_node.text == formula:
-                    value_node = cell.find(f"{qualified}v")
-                    if value_node is None:
-                        value_node = ET.SubElement(cell, f"{qualified}v")
-                    value_node.text = str(value)
-                    content = ET.tostring(root, encoding="utf-8", xml_declaration=False)
-                    replacement_made = True
-            target.writestr(entry, content)
+    try:
+        with (
+            zipfile.ZipFile(path, "r") as source,
+            zipfile.ZipFile(replacement_path, "w") as target,
+        ):
+            for entry in source.infolist():
+                content = source.read(entry.filename)
+                if entry.filename == "xl/worksheets/sheet1.xml":
+                    root = ET.fromstring(content)
+                    cell = root.find(f".//{qualified}c[@r='{cell_ref}']")
+                    formula_node = None if cell is None else cell.find(f"{qualified}f")
+                    if formula_node is not None and formula_node.text == formula:
+                        value_node = cell.find(f"{qualified}v")
+                        if value_node is None:
+                            value_node = ET.SubElement(cell, f"{qualified}v")
+                        value_node.text = str(value)
+                        content = ET.tostring(root, encoding="utf-8", xml_declaration=False)
+                        replacement_made = True
+                target.writestr(entry, content)
+    finally:
+        if previous_prefix is None:
+            ET._namespace_map.pop(spreadsheet_namespace, None)
+        else:
+            ET._namespace_map[spreadsheet_namespace] = previous_prefix
 
     assert replacement_made, "formula cache placeholder was not found"
     replacement_path.replace(path)

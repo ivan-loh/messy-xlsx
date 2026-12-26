@@ -1,6 +1,8 @@
 """Cross-check public reads against records generated before workbook serialization."""
 
 import openpyxl
+import pandas as pd
+import pyarrow as pa
 import pytest
 
 from messy_xlsx import (
@@ -148,3 +150,84 @@ def test_header_scan_boundary_uses_zero_based_offsets(tmp_path, suffix):
     parsed = parser.parse_sheet("Report")
     assert list(parsed.columns) == ["city", "qty"]
     assert list(parsed.itertuples(index=False, name=None)) == records
+
+
+def test_skip_empty_false_post_normalization_empty_and_cross_sheet_schema_drift(tmp_path):
+    """Exercise skip_empty=False, all-NA post-normalization sheets, schema drift with shared hints, and errors."""
+    path = tmp_path / "multi_edge.xlsx"
+    wb = openpyxl.Workbook()
+
+    s1 = wb.active
+    s1.title = "Orders"
+    s1.append(["Order ID", "Price", "Plant"])
+    s1.append(["001", "1.234,50", "1&3"])
+    s1.append(["002", "2.500,00", 3])
+
+    # Different schema (no Order ID column; should not fail when type_hints mentions order_id)
+    s2 = wb.create_sheet("Events")
+    s2.append(["Date", "Event", "Value"])
+    s2.append(["2025-01-01", "Sale", 1000])
+    s2.append(["2025-01-02", "Return", -50])
+
+    # Sheet that looks populated structurally, then empties after missing-value normalization
+    s3 = wb.create_sheet("AllMissing")
+    s3.append(["ColA", "ColB"])
+    s3.append(["N/A", "null"])
+    s3.append(["NA", ""])
+
+    # Completely blank sheet
+    wb.create_sheet("Blank")
+
+    # Sheet with metadata row containing text + Excel date serial in col 15
+    s5 = wb.create_sheet("MetaSerial")
+    s5.append(["Printed Date : 15-01-2025"] + [None] * 13 + [45672])
+    s5.append(["Order_No", "Type", "Date", "Customer", "Status"])
+    s5.append(["ORD001", "A", "2025-01-10", "ACME", "OPEN"])
+    s5.append(["ORD002", "B", "2025-01-11", "CORP", "CLOSED"])
+
+    wb.save(path)
+    wb.close()
+
+    # skip_empty=False surfaces Blank without skip_reason="Empty sheet"
+    infos_keep_empty = MultiSheetParser(path, MultiSheetOptions(skip_empty=False)).analyze_sheets()
+    blank_info = next(i for i in infos_keep_empty if i.name == "Blank")
+    assert blank_info.is_empty is True
+    assert blank_info.skip_reason is None
+
+    # Shared type_hints & separators work cleanly across divergent schemas; Arrow validation passes
+    results = read_all_sheets(
+        path,
+        sheets=["Orders", "Events", "AllMissing", "MetaSerial"],
+        type_hints={"order_id": "INTEGER"},
+        decimal_separator=",",
+        thousands_separator=".",
+    )
+    assert set(results) == {"Orders", "Events", "MetaSerial"}
+    assert results["Orders"]["order_id"].tolist() == [1, 2]
+    assert results["Orders"]["price"].tolist() == [1234.5, 2500.0]
+    assert results["Orders"]["plant"].tolist() == ["1&3", "3"]
+    pa.Table.from_pandas(results["Orders"], preserve_index=False).validate(full=True)
+
+    assert results["Events"]["date"].tolist() == [
+        pd.Timestamp(2025, 1, 1),
+        pd.Timestamp(2025, 1, 2),
+    ]
+    assert results["MetaSerial"].to_dict("list") == {
+        "order_no": ["ORD001", "ORD002"],
+        "type": ["A", "B"],
+        "date": [pd.Timestamp(2025, 1, 10), pd.Timestamp(2025, 1, 11)],
+        "customer": ["ACME", "CORP"],
+        "status": ["OPEN", "CLOSED"],
+    }
+
+    # Default padded ID preservation (without INTEGER hint)
+    padded = read_all_sheets(path, sheets=["Orders"])["Orders"]
+    assert padded["order_id"].tolist() == ["001", "002"]
+
+    # open_views on AllMissing yields normalized=None cleanly
+    with MultiSheetParser(path, MultiSheetOptions(sheets=["AllMissing"])).open_views() as views:
+        (all_missing_view,) = list(views)
+    assert all_missing_view.normalized is None
+
+    # Requesting a nonexistent sheet in sheets=[] filter returns {} cleanly
+    assert read_all_sheets(path, sheets=["DoesNotExist"]) == {}

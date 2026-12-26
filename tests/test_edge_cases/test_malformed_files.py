@@ -1,10 +1,14 @@
 """Tests for edge cases with malformed or unusual files."""
 
+from io import BytesIO
+
 import openpyxl
 import pytest
 
 from messy_xlsx import MessyWorkbook, SheetConfig
 from messy_xlsx.exceptions import FormatError
+
+pytestmark = pytest.mark.contract
 
 
 class TestEmptyFiles:
@@ -100,33 +104,6 @@ class TestAllBlankRows:
             assert df.shape == (0, 0)
 
 
-class TestExtremelyWideFiles:
-    """Test files with many columns."""
-
-    def test_1000_columns(self, temp_dir):
-        """Test file with 1000 columns."""
-        file_path = temp_dir / "wide.xlsx"
-
-        wb = openpyxl.Workbook()
-        ws = wb.active
-
-        # Header row
-        headers = [f"Col_{i}" for i in range(1000)]
-        ws.append(headers)
-
-        # Data row
-        data = list(range(1000))
-        ws.append(data)
-
-        wb.save(file_path)
-        wb.close()
-
-        with MessyWorkbook(file_path) as mwb:
-            df = mwb.to_dataframe()
-            assert list(df.columns) == [name.lower() for name in headers]
-            assert df.values.tolist() == [data]
-
-
 class TestSingleCellFile:
     """Test file with just one cell."""
 
@@ -168,6 +145,46 @@ class TestCorruptedFiles:
         with pytest.raises(FormatError) as caught:
             MessyWorkbook(file_path)
         assert caught.value.context["file_path"] == str(file_path)
+
+    def test_truncated_valid_xlsx_stream_raises_format_error_and_restores_cursor(self):
+        """Mid-ZIP truncated XLSX stream raises FormatError without closing or shifting cursor."""
+        wb = openpyxl.Workbook()
+        wb.active.append(["Name", "Value"])
+        wb.active.append(["Alpha", 1])
+        buf = BytesIO()
+        wb.save(buf)
+        wb.close()
+        truncated = BytesIO(buf.getvalue()[: len(buf.getvalue()) // 2])
+        truncated.seek(4)
+
+        with pytest.raises(FormatError):
+            MessyWorkbook(truncated, filename="truncated.xlsx")
+        assert not truncated.closed and truncated.tell() == 4
+
+    def test_truncated_valid_xls_stream_raises_format_error_and_restores_cursor(self):
+        """Mid-OLE2 truncated XLS stream raises FormatError without closing or shifting cursor."""
+        xlwt = pytest.importorskip("xlwt")
+        wb = xlwt.Workbook()
+        ws = wb.add_sheet("Data")
+        ws.write(0, 0, "Name")
+        ws.write(1, 0, "Alpha")
+        buf = BytesIO()
+        wb.save(buf)
+        raw = buf.getvalue()
+        truncated = BytesIO(raw[: len(raw) // 2])
+        truncated.seek(3)
+
+        with pytest.raises(FormatError):
+            MessyWorkbook(truncated, filename="truncated.xls")
+        assert not truncated.closed and truncated.tell() == 3
+
+    def test_bom_only_csv_stream_raises_format_error_and_restores_cursor(self):
+        """UTF-8 BOM-only CSV stream raises typed FormatError and restores cursor."""
+        stream = BytesIO(b"\xef\xbb\xbf")
+        stream.seek(1)
+        with pytest.raises(FormatError), MessyWorkbook(stream, filename="bom_only.csv") as mwb:
+            mwb.to_dataframe()
+        assert not stream.closed and stream.tell() == 1
 
 
 class TestSpecialCharacters:

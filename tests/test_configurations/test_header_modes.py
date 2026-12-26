@@ -1,9 +1,12 @@
 """Header selection, confidence boundaries and fallback contracts."""
 
 import math
+from io import BytesIO
 
 import openpyxl
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from messy_xlsx import MessyWorkbook, SheetConfig, StructureError, read_excel
 
@@ -109,3 +112,66 @@ def test_numeric_sheets_use_selected_fallback(tmp_path, width, skip, fallback):
         assert list(frame.columns) == [f"col_{i}" for i in range(width)]
         expected = rows[skip:]
     assert list(frame.itertuples(index=False, name=None)) == expected
+
+
+@settings(max_examples=12, deadline=None, derandomize=True)
+@given(
+    width=st.integers(2, 9),
+    banners=st.integers(0, 5),
+    gap=st.booleans(),
+    values=st.lists(st.integers(-5000, 5000), min_size=1, max_size=8),
+)
+def test_generated_headers_and_records_survive_shifting(width, banners, gap, values):
+    """Shifting a rectangular table down behind banners and blank rows preserves headers and records."""
+    labels = [f"field_{col}" for col in range(width)]
+    records = [tuple(value + col for col in range(width)) for value in values]
+    stream = BytesIO()
+    book = openpyxl.Workbook()
+    sheet = book.active
+    for n in range(banners):
+        sheet.append([f"Inventory {n}"])
+    if gap:
+        sheet.append([])
+    sheet.append(labels)
+    for record in records:
+        sheet.append(record)
+    book.save(stream)
+    book.close()
+
+    for config in (
+        SheetConfig(),
+        SheetConfig(header_detection_mode="auto", header_fallback="error"),
+    ):
+        with MessyWorkbook(stream, sheet_config=config) as workbook:
+            structure = workbook.get_structure()
+            frame = workbook.to_dataframe()
+        assert structure.header_row == banners + int(gap) + 1
+        assert structure.metadata_rows == list(range(1, banners + 1))
+        assert structure.suggested_skip_rows == banners + int(gap)
+        assert list(frame.columns) == labels
+        assert list(frame.itertuples(index=False, name=None)) == records
+
+
+def test_header_rows_zero_and_two_contract_in_manual_mode(tmp_path):
+    """Explicit header_rows=0 and header_rows=2 take effect cleanly in manual mode."""
+    rows = [("GroupA", "GroupB"), ("Sub1", "Sub2"), (10, 20), (30, 40)]
+    path = _write(tmp_path / "header_rows_contract.xlsx", rows)
+
+    zero_hdr = read_excel(
+        path,
+        header_detection_mode="manual",
+        header_rows=0,
+        sanitize_column_names=False,
+        normalize=False,
+    )
+    assert list(zero_hdr.columns) == ["col_0", "col_1"]
+    assert len(zero_hdr) == 4
+
+    two_hdr = read_excel(
+        path,
+        header_detection_mode="manual",
+        header_rows=2,
+        sanitize_column_names=False,
+    )
+    assert list(two_hdr.columns) == ["GroupA__Sub1", "GroupB__Sub2"]
+    assert two_hdr.values.tolist() == [[10, 20], [30, 40]]

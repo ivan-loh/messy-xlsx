@@ -8,9 +8,8 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.contract
-
 SCRIPT = Path(__file__).resolve().parents[1] / "benchmarks" / "parse.py"
+GENERATE_SCRIPT = Path(__file__).resolve().parents[1] / "benchmarks" / "generate.py"
 
 
 def _benchmark(monkeypatch, peaks, *args):
@@ -77,3 +76,24 @@ def test_cell_range_is_used_only_for_range_benchmarks(monkeypatch, args):
     with pytest.raises(SystemExit) as error:
         _benchmark(monkeypatch, [], *args)
     assert error.value.code == 2
+
+
+def test_benchmark_generator_rejects_existing_path_and_produces_readable_tables(
+    tmp_path, monkeypatch
+):
+    """benchmarks/generate.py CLI guards existing outputs and produces valid multi-table XLSX."""
+    existing = tmp_path / "already_exists.xlsx"
+    existing.write_bytes(b"placeholder")
+    monkeypatch.setattr(sys, "argv", [str(GENERATE_SCRIPT), str(existing)])
+    with pytest.raises(SystemExit) as err:
+        runpy.run_path(str(GENERATE_SCRIPT), run_name="__main__")
+    assert err.value.code == 2
+
+    target = tmp_path / "tables_bench.xlsx"
+    monkeypatch.setattr(sys, "argv", [str(GENERATE_SCRIPT), str(target), "--layout", "tables"])
+    runpy.run_path(str(GENERATE_SCRIPT), run_name="__main__")
+    assert target.is_file() and target.stat().st_size > 0
+    from messy_xlsx import analyze_structure
+
+    structure = analyze_structure(target, "Blocks")
+    assert structure.num_tables == 8

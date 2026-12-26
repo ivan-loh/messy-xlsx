@@ -168,3 +168,84 @@ def test_failure_closes_the_archive_and_preserves_the_borrowed_input(monkeypatch
         _excel_reader.load_workbook(data, read_only=True)
     assert len(archives) == 1 and archives[0].fp is None
     assert not data.closed
+
+
+def test_bad_manifest_with_ambiguous_workbook_still_fails():
+    parts = _book()
+    link = (
+        b'<Relationship Id="other" '
+        b'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+        b'Target="xl/workbook.xml"/>'
+    )
+    parts["_rels/.rels"] = parts["_rels/.rels"].replace(
+        b"</Relationships>", link + b"</Relationships>"
+    )
+    data = _damage(parts, "xml")
+    with pytest.raises(FormatError):
+        read_excel_tables(data)
+    assert data.tell() == 5 and not data.closed
+
+
+def test_manifest_recovery_rejects_oversized_metadata_part(monkeypatch):
+    from messy_xlsx import _excel_reader
+
+    parts = _book()
+    source = _damage(parts, "xml")
+    monkeypatch.setattr(_excel_reader, "_MAX_REPAIR_BYTES", 32)
+    with pytest.raises((FormatError, StructureError)):
+        read_excel(source, sheet="Sheet", auto_detect=False, cell_range="A1:C6")
+    assert source.tell() == 5 and not source.closed
+
+
+@pytest.mark.filterwarnings("ignore:Duplicate name:UserWarning")
+def test_manifest_recovery_rejects_duplicate_zip_entries():
+    parts = _book()
+    del parts[ARC_CONTENT_TYPES]
+    data = BytesIO()
+    with ZipFile(data, "w", compression=ZIP_DEFLATED) as archive:
+        for name, content in parts.items():
+            archive.writestr(name, content)
+        archive.writestr("xl/workbook.xml", parts["xl/workbook.xml"])
+    data.seek(5)
+    with pytest.raises((FormatError, StructureError)):
+        read_excel(data, sheet="Sheet", auto_detect=False, cell_range="A1:C6")
+    assert data.tell() == 5 and not data.closed
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "path_traversal",
+        "invalid_rels_root",
+        "invalid_workbook_root",
+        "unreferenced_styles",
+        "unreferenced_shared_strings",
+    ],
+)
+def test_manifest_recovery_rejects_unsafe_or_unreferenced_parts(case):
+    parts = _book(shared=(case == "unreferenced_shared_strings"))
+    if case == "path_traversal":
+        parts[ARC_WORKBOOK_RELS] = parts[ARC_WORKBOOK_RELS].replace(
+            b"/xl/worksheets/sheet2.xml", b"../outside.xml"
+        )
+    elif case == "invalid_rels_root":
+        parts["_rels/.rels"] = b"<NotRelationships/>"
+    elif case == "invalid_workbook_root":
+        parts["xl/workbook.xml"] = b"<notWorkbook/>"
+    elif case == "unreferenced_styles":
+        # Remove the styles relationship while leaving xl/styles.xml in archive
+        import re
+
+        parts[ARC_WORKBOOK_RELS] = re.sub(
+            rb"<Relationship[^>]*styles[^>]*/>", b"", parts[ARC_WORKBOOK_RELS]
+        )
+    elif case == "unreferenced_shared_strings":
+        import re
+
+        parts[ARC_WORKBOOK_RELS] = re.sub(
+            rb"<Relationship[^>]*sharedStrings[^>]*/>", b"", parts[ARC_WORKBOOK_RELS]
+        )
+    source = _damage(parts, "xml")
+    with pytest.raises((FormatError, StructureError)):
+        read_excel(source, sheet="Sheet", auto_detect=False, cell_range="A1:C6")
+    assert source.tell() == 5 and not source.closed

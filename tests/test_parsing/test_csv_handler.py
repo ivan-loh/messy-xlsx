@@ -1,6 +1,10 @@
 """Unit tests for CSVHandler."""
 
+import pytest
+
 from messy_xlsx.parsing import CSVHandler, ParseOptions
+
+pytestmark = pytest.mark.contract
 
 
 class TestCSVHandler:

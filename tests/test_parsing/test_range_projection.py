@@ -1,6 +1,6 @@
 """Compare selective XML and native table reads with complete XML extraction."""
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from io import BytesIO
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -14,7 +14,7 @@ from openpyxl.utils.datetime import CALENDAR_MAC_1904
 
 from messy_xlsx import FormatError, MessyWorkbook, _window, read_excel, read_excel_tables
 from messy_xlsx._source import SourceHandle
-from messy_xlsx.parsing import ParseOptions, XLSXHandler
+from messy_xlsx.parsing import ParseOptions, XLSXHandler, xlsx_handler
 
 pytestmark = pytest.mark.contract
 SHEET = "xl/worksheets/sheet1.xml"
@@ -121,20 +121,6 @@ def test_out_of_window_xml_errors_are_still_fatal(defect):
     with pytest.raises(FormatError):
         read_excel(data, auto_detect=False, cell_range="A1:B5")
     assert not data.closed and data.tell() == 5
-
-
-def test_bad_manifest_with_ambiguous_workbook_still_fails():
-    def duplicate_root(xml):
-        link = b'<Relationship Id="other" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
-        return xml.replace(b"</Relationships>", link + b"</Relationships>")
-
-    data = _rewrite(
-        _build([["Item", "Count"], ["A", 7]]),
-        {"[Content_Types].xml": lambda _: b"<Types><broken>", "_rels/.rels": duplicate_root},
-    )
-    with pytest.raises(FormatError):
-        read_excel_tables(data)
-    assert data.tell() == 5 and not data.closed
 
 
 @pytest.mark.parametrize(("top", "left"), [(0, 0), (1, 1), (3, 0)])
@@ -332,3 +318,191 @@ def test_nonfinite_numeric_cells_cannot_turn_into_missing_or_infinite_table_valu
     with pytest.raises(FormatError):
         read_excel_tables(source)
     assert not source.closed and source.tell() == 5
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        datetime(2024, 4, 10, 12, 34, 56, 3500),
+        datetime(2024, 4, 10, 12, 34, 58, 999500),
+        datetime(1906, 4, 10, 23, 59, 59, 999500),
+        timedelta(hours=1, minutes=2, microseconds=500),
+        timedelta(days=4, microseconds=-500),
+    ],
+    ids=["timestamp", "next-second", "next-day", "duration", "duration-next-day"],
+)
+@pytest.mark.parametrize("batched", [False, True])
+def test_half_milliseconds_and_rollovers_match_saved_serials(value, batched, monkeypatch):
+    # Leave multiple ordinary batches before the first ambiguous serial.
+    stream = _build(
+        [["Record", "Value"], *[[f"entry-{i}", v] for i, v in enumerate([None] * 12 + [value])]]
+    )
+    reference = openpyxl.load_workbook(BytesIO(stream.getvalue()), data_only=True)
+    expected = reference.active["B14"].value
+    reference.close()
+    if batched:
+        monkeypatch.setattr(xlsx_handler, "_BATCH_CELLS", 8)
+        monkeypatch.setattr(xlsx_handler, "_MIN_BATCH_ROWS", 2)
+    (frame,) = read_excel_tables(stream)
+    assert frame.shape == (13, 2)
+    assert frame.iloc[:-1, 1].isna().all()
+    assert frame.iloc[-1, 1] == expected
+    assert not stream.closed and stream.tell() == 5
+
+
+def test_whole_dates_keep_native_table_conversion(monkeypatch):
+    stream = _build(
+        [
+            ["Record", "Value"],
+            ["entry-0", date(2024, 2, 28)],
+            ["entry-1", date(2024, 2, 29)],
+            ["entry-2", date(2024, 3, 1)],
+        ]
+    )
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("whole Excel dates should not require a second read")
+
+    monkeypatch.setattr(XLSXHandler, "_parse_openpyxl", unexpected)
+    (frame,) = read_excel_tables(stream)
+    assert frame.iloc[:, 1].tolist() == [
+        datetime(2024, 2, 28),
+        datetime(2024, 2, 29),
+        datetime(2024, 3, 1),
+    ]
+
+
+def test_window_handles_iso_date_cells_and_inline_rich_text_and_escapes():
+    """Window projection handles t='d' ISO dates, inline rich text, and _x005F_ escapes."""
+    base = _build([["Label", "When"], ["placeholder", 1], ["outside", 2]])
+
+    def inject(xml):
+        xml = xml.replace(
+            b'<c r="A2" t="inlineStr"><is><t>placeholder</t></is></c>',
+            b'<c r="A2" t="inlineStr"><is><r><t>part1</t></r><r><t> part2</t></r></is></c>',
+        )
+        xml = xml.replace(
+            b'<c r="B2" t="n"><v>1</v></c>',
+            b'<c r="B2" t="d"><v>2025-03-14T09:30:00</v></c>',
+        )
+        return xml.replace(
+            b'<c r="B3" t="n"><v>2</v></c>',
+            b'<c r="B3" t="d"><v>2025-03-15</v></c>',
+        )
+
+    source = _rewrite(base, {SHEET: inject})
+    options = ParseOptions(cell_range="A1:B2", header_rows=1)
+    expected = _xml_reference(source, options)
+    actual = XLSXHandler().parse(source, "Sheet", options)
+    pd.testing.assert_frame_equal(actual, expected, check_exact=True)
+    assert actual.iloc[0, 0] == "part1 part2"
+    assert actual.iloc[0, 1] == datetime(2025, 3, 14, 9, 30, 0)
+
+    # _x005F_ escaped literal in sharedStrings matches XML reader
+    esc_base = _build([[0], [1]])
+    strings = (
+        b'<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        b"<si><t>Literal_x005F_x0020_Tag</t></si><si><t>ok</t></si></sst>"
+    )
+    esc = _rewrite(
+        esc_base,
+        {
+            "[Content_Types].xml": lambda xml: xml.replace(
+                b"</Types>",
+                b'<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>',
+            ),
+            SHEET: lambda xml: xml.replace(b't="n"', b't="s"'),
+        },
+    )
+    with ZipFile(esc, "a") as archive:
+        archive.writestr("xl/sharedStrings.xml", strings)
+    esc.seek(5)
+    opts = ParseOptions(cell_range="A1:A2", header_rows=0)
+    pd.testing.assert_frame_equal(
+        XLSXHandler().parse(esc, "Sheet", opts), _xml_reference(esc, opts), check_exact=True
+    )
+
+
+@pytest.mark.parametrize("mac", [False, True])
+def test_1900_leap_boundary_and_1904_dates_match_xml_reader(mac):
+    """Boundary Excel serials (1, 59, 60, 61) and 1904 dates match complete XML semantics."""
+    book = openpyxl.Workbook()
+    if mac:
+        book.epoch = CALENDAR_MAC_1904
+    ws = book.active
+    ws.append(["Serial", "Date"])
+    for idx, serial in enumerate([1, 59, 61, 45350], start=2):
+        ws.append([serial, serial])
+        ws.cell(idx, 2).number_format = "yyyy-mm-dd"
+    buf = BytesIO()
+    book.save(buf)
+    book.close()
+    buf.seek(5)
+    opts = ParseOptions(cell_range="A1:B5", header_rows=1)
+    expected = _xml_reference(buf, opts)
+    actual = XLSXHandler().parse(buf, "Sheet", opts)
+    pd.testing.assert_frame_equal(actual, expected, check_exact=True)
+
+
+def test_sparse_sheet_bounded_window_reads_without_materializing_far_cell():
+    """Bounded cell_range read on a sheet with a far cell at XFD1048576 stays fast and exact."""
+    book = openpyxl.Workbook()
+    ws = book.active
+    ws.append(["Item", "Qty"])
+    ws.append(["Alpha", 10])
+    ws.append(["Beta", 20])
+    ws["XFD1048576"] = 99
+    buf = BytesIO()
+    book.save(buf)
+    book.close()
+    buf.seek(5)
+
+    df = read_excel(buf, auto_detect=False, cell_range="A1:B3")
+    assert df.to_dict("list") == {"item": ["Alpha", "Beta"], "qty": [10, 20]}
+    assert not buf.closed and buf.tell() == 5
+
+
+def test_multi_table_mid_traversal_fallback_preserves_both_tables():
+    """When table 2 triggers an exact-integer XML fallback, both stacked tables remain exact."""
+    huge = 2**53 + 1
+    rows = [
+        ["Item", "Count"],
+        ["a", 1],
+        ["b", 2],
+        [],
+        [],
+        ["Key", "BigInt"],
+        ["x", 10],
+        ["y", 123456],
+    ]
+    base = _build(rows)
+    source = _rewrite(
+        base, {SHEET: lambda xml: xml.replace(b"<v>123456</v>", f"<v>{huge}</v>".encode())}
+    )
+    t1, t2 = read_excel_tables(source)
+    assert t1.to_dict("list") == {"item": ["a", "b"], "count": [1, 2]}
+    assert int(t2["big_int"].iloc[0]) == 10
+    assert int(t2["big_int"].iloc[1]) == huge
+    assert not source.closed and source.tell() == 5
+
+
+def test_window_projection_fallback_on_unordered_rows_dtd_and_negative_shared_index():
+    """Unordered rows, DTD declarations, and negative shared string indices trigger fallback cleanly."""
+    base = _build([["A", "B"], [1, 2], [3, 4]])
+
+    # Unordered row numbers fall back to full reader (returns None from read_window)
+    unordered = _rewrite(base, {SHEET: lambda xml: xml.replace(b'r="3"', b'r="2"')})
+    with SourceHandle(unordered) as src:
+        assert _window.read_window(src, "Sheet", (1, 1, 2, 2)) is None
+
+    # DTD declaration in worksheet causes read_window fallback & FormatError on read
+    dtd = _rewrite(base, {SHEET: lambda xml: b"<!DOCTYPE worksheet>" + xml})
+    with SourceHandle(dtd) as src:
+        assert _window.read_window(src, "Sheet", (1, 1, 2, 2)) is None
+
+    # Negative shared string index fails validation
+    neg_sst = _rewrite(
+        base, {SHEET: lambda xml: xml.replace(b'r="B3" t="n"><v>4</v>', b'r="B3" t="s"><v>-1</v>')}
+    )
+    with pytest.raises(FormatError):
+        read_excel(neg_sst, auto_detect=False, cell_range="A1:B2")
