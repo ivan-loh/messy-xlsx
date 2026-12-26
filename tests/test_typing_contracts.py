@@ -100,6 +100,8 @@ def test_pep561_downstream_strict_mypy(tmp_path):
     pytest.importorskip("mypy")
     snippet = tmp_path / "consumer.py"
     snippet.write_text(_DOWNSTREAM_SNIPPET, encoding="utf-8")
+    mypy_ini = tmp_path / "mypy.ini"
+    mypy_ini.write_text("[mypy]\n", encoding="utf-8")
 
     repo_root = Path(__file__).resolve().parents[1]
     env = os.environ.copy()
@@ -109,7 +111,7 @@ def test_pep561_downstream_strict_mypy(tmp_path):
             sys.executable,
             "-m",
             "mypy",
-            "--config-file=/dev/null",
+            f"--config-file={mypy_ini}",
             "--strict",
             "--ignore-missing-imports",
             str(snippet),
