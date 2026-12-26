@@ -13,6 +13,8 @@ from messy_xlsx.normalization import (
     WhitespaceNormalizer,
 )
 
+pytestmark = pytest.mark.contract
+
 
 def test_unchanged_numeric_columns_share_storage_until_written():
     original = pd.DataFrame({"qty": np.arange(4096), "cost": np.arange(4096) / 100})

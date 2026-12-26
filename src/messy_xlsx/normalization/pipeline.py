@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 
 from messy_xlsx.normalization._columns import identifier_column, resolve_hints
+from messy_xlsx.normalization._sample import safe_is_object_dtype
 from messy_xlsx.normalization.dates import DateNormalizer
 from messy_xlsx.normalization.missing_values import MissingValueHandler
 from messy_xlsx.normalization.numbers import NumberNormalizer
@@ -86,7 +87,7 @@ class NormalizationPipeline:
                 df = self.numbers._normalize_frame(df, semantic_hints, weights)
 
         if "dates" not in skip_steps:
-            df = self.dates.normalize(df, semantic_hints)
+            df = self.dates.normalize(df, semantic_hints, _explicit_hints=explicit)
 
         # Type coercion should be last - ensures BQ/Arrow compatibility
         if "type_coercion" not in skip_steps:
@@ -192,7 +193,7 @@ class NormalizationPipeline:
                 and rule == previous_rule
                 and series.dtype == previous.dtype
             ):
-                if pd.api.types.is_object_dtype(series.dtype):
+                if safe_is_object_dtype(series.dtype):
                     # Equality alone cannot distinguish True, 1 and 1.0.
                     repeated[position] = all(
                         a is b

@@ -7,9 +7,13 @@
 import re
 
 import pandas as pd
-from pandas.api.types import is_object_dtype, is_string_dtype
 
-from messy_xlsx.normalization._sample import transform_strings
+from messy_xlsx.normalization._sample import (
+    coerce_string_view,
+    is_text_like_dtype,
+    safe_is_object_dtype,
+    transform_strings,
+)
 
 # ============================================================================
 # Patterns
@@ -40,7 +44,7 @@ class WhitespaceNormalizer:
         df = df.copy(deep=False)
 
         for idx, dtype in enumerate(df.dtypes):
-            if is_object_dtype(dtype) or is_string_dtype(dtype):
+            if safe_is_object_dtype(dtype) or is_text_like_dtype(dtype):
                 series = df.iloc[:, idx]
                 cleaned = self._normalize_column(series, preserve_linebreaks)
                 if cleaned is not series:
@@ -54,6 +58,7 @@ class WhitespaceNormalizer:
         preserve_linebreaks: bool,
     ) -> pd.Series:
         """Normalize whitespace in a single column."""
+        series = coerce_string_view(series)
         pattern = _HORIZONTAL_WS_PATTERN if preserve_linebreaks else _ALL_WS_PATTERN
         if series.dtype == object:
             kind = pd.api.types.infer_dtype(series, skipna=True)

@@ -22,10 +22,29 @@ EUROPEAN_FORMAT_PATTERNS = [
     r"\[\$€",
 ]
 
-COMMA_DECIMAL_PATTERN = re.compile(r"\d,\d{2}(?!\d)")
-DOT_DECIMAL_PATTERN = re.compile(r"\d\.\d{2}(?!\d)")
-DOT_THOUSANDS_PATTERN = re.compile(r"\d\.\d{3}")
-COMMA_THOUSANDS_PATTERN = re.compile(r"\d,\d{3}")
+_CURRENCY_RE = re.compile(r"\$|€|£|¥|₹|CHF|kr|zł")
+_NUMERIC_CHARS = re.compile(r"^[+-]?[\d.,]+$")
+COMMA_DECIMAL_PATTERN = re.compile(
+    r"^[+-]?(?:[1-9]\d{0,2}(?:\.\d{3})+,\d+|0,\d+|[1-9]\d{3,},\d+|[1-9]\d{0,2},(?:\d{1,2}|\d{4,}))$"
+)
+DOT_DECIMAL_PATTERN = re.compile(
+    r"^[+-]?(?:[1-9]\d{0,2}(?:,\d{3})+\.\d+|0\.\d+|[1-9]\d{3,}\.\d+|[1-9]\d{0,2}\.(?:\d{1,2}|\d{4,}))$"
+)
+DOT_THOUSANDS_PATTERN = re.compile(r"^[+-]?[1-9]\d{0,2}(?:\.\d{3})+(?:,\d+|\.\d{3})$")
+COMMA_THOUSANDS_PATTERN = re.compile(r"^[+-]?[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+|,\d{3})$")
+
+
+def _clean_token(value: str) -> str | None:
+    """Strip accounting parens, currency symbols, and spaces before locale matching."""
+    s = value.strip()
+    if not s:
+        return None
+    if len(s) >= 2 and s[0] == "(" and s[-1] == ")":
+        s = s[1:-1].strip()
+    s = _CURRENCY_RE.sub("", s).replace(" ", "").strip()
+    if not s or not _NUMERIC_CHARS.match(s):
+        return None
+    return s
 
 
 # ============================================================================
@@ -124,14 +143,17 @@ class LocaleDetector:
         dot_thousands_count = 0
         comma_thousands_count = 0
 
-        for value in text_values:
-            if COMMA_DECIMAL_PATTERN.search(value):
+        for raw in text_values:
+            value = _clean_token(raw)
+            if value is None:
+                continue
+            if COMMA_DECIMAL_PATTERN.match(value):
                 comma_decimal_count += 1
-            if DOT_DECIMAL_PATTERN.search(value):
+            if DOT_DECIMAL_PATTERN.match(value):
                 dot_decimal_count += 1
-            if DOT_THOUSANDS_PATTERN.search(value):
+            if DOT_THOUSANDS_PATTERN.match(value):
                 dot_thousands_count += 1
-            if COMMA_THOUSANDS_PATTERN.search(value):
+            if COMMA_THOUSANDS_PATTERN.match(value):
                 comma_thousands_count += 1
 
         european_score = comma_decimal_count + dot_thousands_count

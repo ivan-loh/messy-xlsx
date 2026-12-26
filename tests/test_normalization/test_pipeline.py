@@ -1,28 +1,23 @@
-"""Unit tests for NormalizationPipeline."""
+"""Unit and contract tests for NormalizationPipeline and SheetConfig normalization toggles."""
 
+from __future__ import annotations
+
+import openpyxl
 import pandas as pd
+import pytest
 
+from messy_xlsx import MessyWorkbook, SheetConfig
 from messy_xlsx.normalization import NormalizationPipeline
+
+pytestmark = pytest.mark.contract
 
 
 class TestNormalizationPipeline:
-    """Test normalization pipeline."""
-
-    def test_pipeline_execution(self):
-        """Test that all normalization steps execute."""
-        pipeline = NormalizationPipeline(decimal_separator=".", thousands_separator=",")
-
-        df = pd.DataFrame({"text": ["  hello  ", "world  "], "amount": ["$1,234.56", "$2,345.67"]})
-
-        result = pipeline.normalize(df)
-
-        expected = pd.DataFrame({"text": ["hello", "world"], "amount": [1234.56, 2345.67]})
-        pd.testing.assert_frame_equal(result, expected)
+    """Test normalization pipeline ordering, analysis, step skipping, and edge shapes."""
 
     def test_pipeline_order(self):
         """Padded missing markers must not prevent normalization of the other rows."""
         pipeline = NormalizationPipeline(decimal_separator=".", thousands_separator=",")
-
         df = pd.DataFrame({"messy": ["  $1,234.56  ", "  NA  ", "  $2,345.67  "]})
 
         result = pipeline.normalize(df)
@@ -31,27 +26,20 @@ class TestNormalizationPipeline:
         pd.testing.assert_frame_equal(result, expected)
 
     def test_empty_dataframe(self):
-        """Test handling empty DataFrame."""
+        """Empty 0x0 DataFrame returns cleanly without error."""
         pipeline = NormalizationPipeline()
+        pd.testing.assert_frame_equal(pipeline.normalize(pd.DataFrame()), pd.DataFrame())
 
-        df = pd.DataFrame()
-
-        result = pipeline.normalize(df)
-
-        pd.testing.assert_frame_equal(result, pd.DataFrame())
-
-    def test_preserve_column_types(self):
-        """Test that appropriate column types are preserved."""
-        pipeline = NormalizationPipeline()
-
+    def test_narrow_duplicate_columns_normalize_independently(self):
+        """Narrow frames (<64 cols) with duplicate column labels normalize each position cleanly."""
+        pipeline = NormalizationPipeline(decimal_separator=".", thousands_separator=",")
         df = pd.DataFrame(
-            {"int_col": [1, 2, 3], "float_col": [1.5, 2.5, 3.5], "str_col": ["a", "b", "c"]}
+            [["$1,000.00", "  Alpha  "], ["$2,500.50", "Beta"]], columns=["Val", "Val"]
         )
-
-        original = df.copy()
-        result = pipeline.normalize(df)
-        pd.testing.assert_frame_equal(result, original)
-        pd.testing.assert_frame_equal(df, original)
+        result = pipeline.normalize(df, semantic_hints={})
+        assert result.columns.tolist() == ["Val", "Val"]
+        assert result.iloc[:, 0].tolist() == [1000.0, 2500.5]
+        assert result.iloc[:, 1].tolist() == ["Alpha", "Beta"]
 
     def test_analysis_reports_semantics_and_conflicts_without_mutating_input(self):
         original = pd.DataFrame(
@@ -88,3 +76,54 @@ class TestNormalizationPipeline:
         pd.testing.assert_series_equal(parsed["note"], original["note"])
         assert parsed["fee"].tolist() == [1000, 2000]
         assert parsed["when"].tolist() == [pd.Timestamp(2024, 1, 1), pd.Timestamp(2024, 1, 2)]
+
+
+@pytest.mark.parametrize(
+    ("config_kwargs", "expected"),
+    [
+        (
+            {},
+            {
+                "date": [pd.Timestamp(2024, 1, 1)],
+                "amount": [1234.56],
+                "note": ["hello world"],
+            },
+        ),
+        (
+            {"normalize": False, "sanitize_column_names": False},
+            {
+                "Date": ["2024-01-01"],
+                "Amount": ["  $1,234.56  "],
+                "Note": ["  hello   world  "],
+            },
+        ),
+        (
+            {"normalize_dates": False},
+            {"date": ["2024-01-01"], "amount": [1234.56], "note": ["hello world"]},
+        ),
+        (
+            {"normalize_numbers": False},
+            {"date": [pd.Timestamp(2024, 1, 1)], "amount": ["$1,234.56"], "note": ["hello world"]},
+        ),
+        (
+            {"normalize_whitespace": False},
+            {
+                "date": [pd.Timestamp(2024, 1, 1)],
+                "amount": [1234.56],
+                "note": ["  hello   world  "],
+            },
+        ),
+    ],
+)
+def test_sheet_config_normalization_toggles(tmp_path, config_kwargs, expected):
+    """Each SheetConfig normalization switch independently disables only its own stage."""
+    path = tmp_path / "toggles.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["Date", "Amount", "Note"])
+    ws.append(["2024-01-01", "  $1,234.56  ", "  hello   world  "])
+    wb.save(path)
+    wb.close()
+
+    with MessyWorkbook(path, sheet_config=SheetConfig(**config_kwargs)) as mwb:
+        assert mwb.to_dataframe().to_dict("list") == expected

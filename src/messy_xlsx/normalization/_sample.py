@@ -2,8 +2,44 @@
 
 from collections.abc import Callable
 from itertools import islice
+from typing import Any
 
 import pandas as pd
+import pyarrow as pa
+
+
+def is_arrow_string_dtype(dtype: Any) -> bool:
+    """Return True for PyArrow string, large_string, or string_view extension dtypes."""
+    if not isinstance(dtype, pd.ArrowDtype):
+        return False
+    pa_type = dtype.pyarrow_dtype
+    return bool(
+        pa.types.is_string(pa_type)
+        or pa.types.is_large_string(pa_type)
+        or pa.types.is_string_view(pa_type)
+    )
+
+
+def coerce_string_view(series: pd.Series) -> pd.Series:
+    """Cast Arrow string_view to standard Arrow string via PyArrow so pandas .str works."""
+    if isinstance(series.dtype, pd.ArrowDtype) and pa.types.is_string_view(
+        series.dtype.pyarrow_dtype
+    ):
+        casted = series.array._pa_array.cast(pa.string())
+        return pd.Series(
+            casted, index=series.index, name=series.name, dtype=pd.ArrowDtype(pa.string())
+        )
+    return series
+
+
+def is_text_like_dtype(dtype: Any) -> bool:
+    """Return True for pandas StringDtype or PyArrow string extension dtypes."""
+    return isinstance(dtype, pd.StringDtype) or is_arrow_string_dtype(dtype)
+
+
+def safe_is_object_dtype(dtype: Any) -> bool:
+    """Check object dtype without triggering NotImplementedError on Arrow string_view."""
+    return not isinstance(dtype, pd.ArrowDtype) and pd.api.types.is_object_dtype(dtype)
 
 
 def non_null_sample(series: pd.Series, size: int) -> pd.Series:

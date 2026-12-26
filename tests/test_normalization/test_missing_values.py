@@ -2,8 +2,11 @@
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from messy_xlsx.normalization import MissingValueHandler
+
+pytestmark = pytest.mark.contract
 
 
 class TestMissingValueHandler:
@@ -94,24 +97,40 @@ class TestMissingValueHandler:
         assert pd.isna(result["col"].iloc[2])
 
     def test_preserve_types_no_mixed_types(self):
-        """Test that preserve_types prevents mixed str/float columns."""
+        """Test that preserve_types uses None (not float NaN) on object columns."""
         handler = MissingValueHandler(preserve_types=True)
 
-        df = pd.DataFrame({"col": ["value", "NA", "another"]})
+        df = pd.DataFrame({"col": pd.Series(["value", "NA", "another"], dtype=object)})
 
         result = handler.normalize(df, drop_empty_rows=False)
 
-        expected = pd.DataFrame({"col": ["value", None, "another"]})
-        pd.testing.assert_frame_equal(result, expected)
+        assert result["col"].iloc[1] is None
+        assert result["col"].tolist() == ["value", None, "another"]
 
     def test_legacy_mode_uses_nan(self):
-        """Test that preserve_types=False uses np.nan (legacy behavior)."""
+        """Test that preserve_types=False uses np.nan on object columns (legacy behavior)."""
         handler = MissingValueHandler(preserve_types=False)
 
-        df = pd.DataFrame({"col": ["value", "NA", "another"]})
+        df = pd.DataFrame({"col": pd.Series(["value", "NA", "another"], dtype=object)})
 
         result = handler.normalize(df, drop_empty_rows=False)
 
-        # With legacy mode, NA becomes np.nan (a float)
+        # With legacy mode, NA becomes np.nan (a float) rather than None
         assert isinstance(result["col"].iloc[1], float)
         assert np.isnan(result["col"].iloc[1])
+
+    @pytest.mark.parametrize(
+        "dtype", ["object", "str", "string[python]", "string[pyarrow]", "category"]
+    )
+    def test_missing_tokens_replaced_across_string_and_categorical_dtypes(self, dtype):
+        """Missing tokens become NA across pandas 3 string/object/categorical dtypes without mutating input."""
+        handler = MissingValueHandler(preserve_types=True)
+        df = pd.DataFrame({"col": pd.Series(["value", "NA", "another"], dtype=dtype)})
+        snapshot = df.copy(deep=True)
+
+        result = handler.normalize(df, drop_empty_rows=False)
+
+        assert result["col"].iloc[0] == "value"
+        assert pd.isna(result["col"].iloc[1])
+        assert result["col"].iloc[2] == "another"
+        pd.testing.assert_frame_equal(df, snapshot)

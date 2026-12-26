@@ -17,7 +17,7 @@ from messy_xlsx.normalization import (
 pytestmark = pytest.mark.contract
 
 
-@settings(max_examples=30, deadline=None)
+@settings(deadline=None)
 @given(
     cents=st.lists(st.integers(-(10**9), 10**9), min_size=1, max_size=12),
     separators=st.sampled_from([(".", ","), (",", "."), (".", "'"), (",", " ")]),
@@ -45,7 +45,7 @@ def test_accounting_amounts_round_trip_in_either_order(cents, separators, symbol
     pd.testing.assert_frame_equal(frame, original)
 
 
-@settings(max_examples=20, deadline=None)
+@settings(deadline=None)
 @given(
     dates=st.lists(st.dates(date(1901, 1, 1), date(2060, 12, 31)), min_size=1, max_size=10),
     text_hint=st.sampled_from(["VARCHAR(25)", "STRING", "TEXT", "CHAR"]),
@@ -71,7 +71,7 @@ def test_calendar_dates_match_excel_serials_under_european_separators(dates, tex
     pd.testing.assert_frame_equal(frame, original)
 
 
-@settings(max_examples=40, deadline=None)
+@settings(deadline=None)
 @given(
     rows=st.lists(
         st.tuples(
@@ -120,7 +120,7 @@ def test_null_tokens_and_empty_axes_preserve_false_zero_and_duplicate_labels(
     pd.testing.assert_frame_equal(frame, original)
 
 
-@settings(max_examples=30, deadline=None)
+@settings(deadline=None)
 @given(
     cells=st.lists(
         st.one_of(
@@ -130,7 +130,7 @@ def test_null_tokens_and_empty_axes_preserve_false_zero_and_duplicate_labels(
         min_size=1,
         max_size=15,
     ),
-    dtype=st.sampled_from([object, "string[python]", "string[pyarrow]"]),
+    dtype=st.sampled_from([object, "str", "string[python]", "string[pyarrow]"]),
 )
 def test_whitespace_matches_unicode_split_and_is_idempotent(cells, dtype):
     frame = pd.DataFrame({"note": pd.array(cells, dtype=dtype), "row": range(len(cells))})
@@ -144,7 +144,7 @@ def test_whitespace_matches_unicode_split_and_is_idempotent(cells, dtype):
     pd.testing.assert_frame_equal(frame, original)
 
 
-@settings(max_examples=20, deadline=None)
+@settings(deadline=None)
 @given(
     name=st.sampled_from(["ID", "Stock Code", "Invoice No.", "ZIP", "itemId", "SKU", "ref"]),
     width=st.integers(2, 24),

@@ -5,10 +5,37 @@
 # ============================================================================
 
 import re
+from typing import Any
 
 import pandas as pd
+import pyarrow as pa
 
 from messy_xlsx.normalization._columns import identifier_column
+from messy_xlsx.normalization._sample import is_text_like_dtype
+from messy_xlsx.normalization.dates import is_date_column_name
+
+
+def _is_numeric_dtype(dtype: Any) -> bool:
+    """Detect numeric dtypes (including nullable Int64/Float64 and PyArrow numbers/decimals)."""
+    if is_text_like_dtype(dtype):
+        return False
+    if isinstance(dtype, pd.ArrowDtype):
+        pa_type = dtype.pyarrow_dtype
+        return bool(
+            pa.types.is_integer(pa_type)
+            or pa.types.is_floating(pa_type)
+            or pa.types.is_decimal(pa_type)
+        )
+    return bool(pd.api.types.is_numeric_dtype(dtype) and not pd.api.types.is_bool_dtype(dtype))
+
+
+def _is_temporal_dtype(dtype: Any) -> bool:
+    """Detect datetime/date dtypes (including PyArrow date32/date64/timestamp)."""
+    if isinstance(dtype, pd.ArrowDtype):
+        pa_type = dtype.pyarrow_dtype
+        return bool(pa.types.is_timestamp(pa_type) or pa.types.is_date(pa_type))
+    return bool(pd.api.types.is_datetime64_any_dtype(dtype))
+
 
 # ============================================================================
 # Config
@@ -104,9 +131,8 @@ class SemanticTypeInference:
         if _STANDALONE_TEMPORAL_COMPONENTS.match(col_lower):
             return "DECIMAL"
 
-        for pattern in DATE_PATTERNS:
-            if re.match(pattern, col_lower):
-                return "TIMESTAMP"
+        if is_date_column_name(col_name):
+            return "TIMESTAMP"
 
         if identifier_column(col_name):
             return "VARCHAR"
@@ -129,18 +155,19 @@ class SemanticTypeInference:
         """Detect when inferred type doesn't match actual data type."""
         warnings = []
         hints = hints or self.infer_types(df)
-        first_dtype: dict[str, str] = {}
+        first_dtype: dict[Any, Any] = {}
         for name, dtype in df.dtypes.items():
-            first_dtype.setdefault(name, str(dtype))
+            first_dtype.setdefault(name, dtype)
 
         for col, expected_type in hints.items():
             if col not in first_dtype:
                 continue
 
-            actual_dtype = first_dtype[col]
+            dtype_obj = first_dtype[col]
+            actual_dtype = str(dtype_obj)
 
             if expected_type == "DECIMAL":
-                if "datetime" in actual_dtype or "timestamp" in actual_dtype:
+                if _is_temporal_dtype(dtype_obj):
                     warnings.append(
                         {
                             "column": col,
@@ -151,7 +178,7 @@ class SemanticTypeInference:
                     )
 
             elif expected_type == "VARCHAR":
-                if "int" in actual_dtype or "float" in actual_dtype:
+                if _is_numeric_dtype(dtype_obj):
                     warnings.append(
                         {
                             "column": col,
@@ -161,9 +188,7 @@ class SemanticTypeInference:
                         }
                     )
 
-            elif expected_type == "TIMESTAMP" and (
-                "int" in actual_dtype or "float" in actual_dtype
-            ):
+            elif expected_type == "TIMESTAMP" and _is_numeric_dtype(dtype_obj):
                 warnings.append(
                     {
                         "column": col,

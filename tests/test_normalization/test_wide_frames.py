@@ -6,6 +6,8 @@ import pytest
 
 from messy_xlsx.normalization import NormalizationPipeline
 
+pytestmark = pytest.mark.contract
+
 
 @pytest.mark.parametrize("dtype", ["str", "string[python]", "string[pyarrow]", object])
 def test_duplicate_labels_and_null_runs_preserve_column_order_and_locale_votes(dtype):
