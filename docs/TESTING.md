@@ -54,7 +54,7 @@ Reference commands live in [AGENTS.md](../AGENTS.md#commands) and [docs/DEVELOPM
 | Parser / detection / normalization change | Exact DataFrame + dtype/Arrow parity tests across affected formats/engines + `make ci` + `make test-release-parity` |
 | Public API / config / contract change | `tests/test_api_compatibility.py` + `tests/test_public_contracts.py` + `tests/test_typing_contracts.py` + `docs/site/` sync |
 | Security / OOXML / trust-boundary change | Negative adversarial tests at the real parser boundary (no mocks) + `bandit` + `make ci` |
-| Packaging / build / `.gitignore` change | `python -m build && twine check dist/* && make test-artifacts && python tests/package_smoke.py` |
+| Packaging / build / `.gitignore` change | `python -m build && twine check dist/* && make test-artifacts` + wheel/sdist venv `python tests/package_smoke.py` (or `--allow-editable` in editable dev venv) |
 | Refactor | Existing contract & property tests pass unchanged (`make ci`) |
 | Docs-only | `make docs-build` + `make harness` |
 
@@ -71,7 +71,7 @@ Reference commands live in [AGENTS.md](../AGENTS.md#commands) and [docs/DEVELOPM
 
 ## Current Baseline & Remaining Backlog
 
-- **Hardened baseline (post Slices 1–7):** `1,804` tests passing with zero `FutureWarning`/`Pandas4Warning`s, `96.27%` line (`5,245/5,448`) / `92.38%` branch (`1,818/1,968`) / `95.24%` combined coverage (`--cov-branch`), strict `mypy --no-incremental src/messy_xlsx/` 0 issues, downstream PEP 561 `mypy --strict` verified against the built wheel, core-only (`[dev]` without `[all]`) contract suite green (`1,343` passed, `57` skipped), and `v0.13.0` release parity verified across all 63 tracked workbooks (`6` independently proven date-normalization fixes, `0` unexpected differences).
+- **Hardened baseline (post Slices 1–7 + 5-auditor verification pass):** `1,817` tests passing with zero `FutureWarning`/`Pandas4Warning`s, `95.81%` line (`5,516/5,757`) / `93.18%` branch / `94.76%` combined coverage (`--cov-branch`), strict `mypy --no-incremental src/messy_xlsx/` 0 issues, downstream PEP 561 `mypy --strict` verified against the built wheel, core-only (`[dev]` without `[all]`) contract suite green (`1,343+` passed), and independent openpyxl-backed `v0.13.0` release parity verified across all 63 tracked workbooks (`6` independently proven date-normalization fixes, `0` unexpected differences).
 - **Automated isolation & hygiene:** `tests/conftest.py` registers `dev`/`ci`/`nightly` Hypothesis profiles and clears the global `StructureCache` around every test; `tests/test_fixture_hygiene.py` enforces zero PII/ERP artifacts across committed fixtures; `tests/test_api_compatibility.py` locks all 33 symbols in `__all__` and every public signature/default/enum/property.
 - **Deferred cleanup tracked in [docs/RISKS.md](RISKS.md):** Consolidating the 8 byte-identical `.xlsx` duplicates in `tests/samples_messy/` & `tests/generated_messy/` into deterministic in-code builders.
 

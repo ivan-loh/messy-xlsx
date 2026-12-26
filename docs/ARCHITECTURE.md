@@ -13,7 +13,7 @@ Caller (Path / str / os.PathLike[str] / BinaryIO / IO[bytes])
 Public Facade (`__init__.py`, `workbook.py`, `sheet.py`, `multi_sheet.py`)
   │
   ├──► Source & IO Boundary (`_source.py`, `_ooxml.py`, `_excel_reader.py`, `_worksheet.py`, `_window.py`)
-  ├──► Detection & Caching (`detection/{format,structure,header,locale}_detector.py`, `cache.py`)
+  ├──► Detection & Caching (`detection/{format_detector,structure_analyzer,header_detector,locale_detector}.py`, `cache.py`)
   ├──► Pure Planning (`parsing/parse_plan.py`) ──► Handlers (`parsing/{xlsx,xls,csv}_handler.py`, `handler_registry.py`)
   ├──► Normalization Pipeline (`normalization/{pipeline,whitespace,missing_values,numbers,dates,type_coercion,type_inference}.py`)
   └──► Optional Cell Formula Engine (`formulas/{config,engine}.py` — single-cell `get_cell()` only)

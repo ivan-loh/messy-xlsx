@@ -8,6 +8,7 @@ import argparse
 import hashlib
 import json
 import logging
+import re
 import subprocess
 import sys
 import tempfile
@@ -19,9 +20,13 @@ import openpyxl
 import pandas as pd
 import pytest
 
+pytestmark = pytest.mark.contract
+
 ROOT = Path(__file__).resolve().parents[1]
 TAG = "v0.13.0"
 WHEEL_SHA256 = "a9e3571c406c1fc33d79ad0db2ee2bd48740a190510a38cb32b5b92ecaec2496"
+_INDEPENDENT_EXCEL_DATE_FLOOR = 18264  # 1950-01-01
+_INDEPENDENT_DATE_HEADS = frozenset({"date", "dates", "datetime", "timestamp", "timestamps"})
 
 
 def _digest(data):
@@ -30,6 +35,11 @@ def _digest(data):
 
 def _labels(values):
     return _digest(repr([(type(v).__name__, v) for v in values]).encode())
+
+
+def _column_hash(series):
+    values = pd.util.hash_pandas_object(series, index=False, categorize=False)
+    return _digest(values.values.tobytes())
 
 
 def _frame(df):
@@ -46,8 +56,7 @@ def _frame(df):
     # column independently so failures identify a field without printing data.
     for pos in range(df.shape[1]):
         column = df.iloc[:, pos]
-        values = pd.util.hash_pandas_object(column, index=False, categorize=False)
-        result[f"column {pos}"] = _digest(values.values.tobytes())
+        result[f"column {pos}"] = _column_hash(column)
         result[f"nulls {pos}"] = _digest(column.isna().values.tobytes())
         if column.dtype == object:
             result[f"types {pos}"] = _digest(repr([type(v).__name__ for v in column]).encode())
@@ -186,7 +195,7 @@ def _changes(reference, candidate):
 
 
 def _extract_changed_columns(old_frame, new_frame, prefix=""):
-    """Return changed column positions if ONLY column values and dtypes differ."""
+    """Return changed column positions if ONLY matching column values and dtypes differ."""
     if not isinstance(old_frame, dict) or not isinstance(new_frame, dict):
         return None
     if "error" in old_frame or "error" in new_frame:
@@ -220,48 +229,121 @@ def _extract_changed_columns(old_frame, new_frame, prefix=""):
         if old_dtypes[pos] == new_dtypes[pos]:
             return None
         cols.append((pos, old_dtypes[pos], new_dtypes[pos]))
-    return cols if cols else None
+
+    # Reject sibling-column dtype regressions where value hashes happened to match.
+    dtype_changed_positions = {
+        pos for pos in range(len(old_dtypes)) if old_dtypes[pos] != new_dtypes[pos]
+    }
+    if not cols or dtype_changed_positions != {pos for pos, _, _ in cols}:
+        return None
+    return cols
 
 
-def _verify_date_normalization_column(raw_col, norm_col, col_name, old_dtype, new_dtype):
-    """Independently prove a column change is one of the verified date-normalization bug fixes."""
-    from messy_xlsx.normalization.dates import _UNHINTED_EXCEL_DATE_MIN, is_date_column_name
+def _independent_is_date_header(name):
+    tokens = [t for t in re.split(r"[^a-z0-9]+", str(name).lower()) if t]
+    return bool(tokens and tokens[-1] in _INDEPENDENT_DATE_HEADS)
 
-    is_date_name = is_date_column_name(col_name)
+
+def _independent_raw_frame(path, sheet_name):
+    """Read raw cell values directly via openpyxl, independent of messy_xlsx."""
+    wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+    try:
+        rows = list(wb[sheet_name].iter_rows(values_only=True))
+    finally:
+        wb.close()
+    if len(rows) < 2:
+        return None
+    headers = [str(v) if v is not None else "" for v in rows[0]]
+    return pd.DataFrame(rows[1:], columns=headers)
+
+
+def _verify_date_normalization_column(
+    raw_col, norm_col, col_name, old_dtype, new_dtype, old_col_hash
+):
+    """Independently prove a column change from raw openpyxl cells and old/new hashes."""
+    if len(raw_col) != len(norm_col):
+        return False
+    if not raw_col.isna().equals(norm_col.isna()):
+        return False
+    raw_non_null = raw_col.dropna()
+    norm_non_null = norm_col.dropna()
+    if raw_non_null.empty:
+        return False
+
+    is_date_head = _independent_is_date_header(col_name)
+
     # Fix 1: v0.13.0 falsely converted non-date integer columns (e.g. days_outstanding)
     # into 1900s Excel serial dates; the checkout preserves the exact raw integers.
     if old_dtype.startswith("datetime64") and new_dtype in ("int64", "Int64", "float64"):
-        if is_date_name:
-            return False
-        raw_non_null = raw_col.dropna()
-        norm_non_null = norm_col.dropna()
-        if len(raw_non_null) != len(norm_non_null) or raw_non_null.empty:
+        if is_date_head:
             return False
         raw_num = pd.to_numeric(raw_non_null, errors="coerce")
-        if raw_num.isna().any() or not (raw_num < _UNHINTED_EXCEL_DATE_MIN).all():
+        if (
+            raw_num.isna().any()
+            or not ((raw_num >= 1) & (raw_num < _INDEPENDENT_EXCEL_DATE_FLOOR)).all()
+        ):
             return False
-        return bool((raw_num.to_numpy() == norm_non_null.to_numpy()).all())
+        if not bool((raw_num.to_numpy() == norm_non_null.to_numpy()).all()):
+            return False
+        old_unit = "ns" if "[ns]" in old_dtype else "us"
+        simulated_old = pd.to_datetime(
+            pd.to_numeric(raw_col, errors="coerce"), unit="D", origin="1899-12-30"
+        ).astype(f"datetime64[{old_unit}]")
+        return _column_hash(simulated_old) == old_col_hash
 
     # Fix 2: v0.13.0 failed to parse named datetime columns (e.g. entered_stage_datetime)
     # leaving them as raw strings; the checkout parses every non-null value to datetime64.
     if old_dtype in ("str", "object", "string") and new_dtype.startswith("datetime64"):
-        if not is_date_name:
+        if not is_date_head:
             return False
-        raw_non_null = raw_col.dropna()
-        norm_non_null = norm_col.dropna()
-        if len(raw_non_null) != len(norm_non_null) or raw_non_null.empty:
+        reparsed = pd.to_datetime(raw_col, errors="coerce")
+        if not reparsed.isna().equals(norm_col.isna()):
             return False
-        reparsed = pd.to_datetime(raw_non_null, errors="coerce")
-        if reparsed.isna().any():
+        if not bool((reparsed.dropna().to_numpy() == norm_non_null.to_numpy()).all()):
             return False
-        return bool((reparsed.to_numpy() == norm_non_null.to_numpy()).all())
+        simulated_old = raw_col.astype(old_dtype) if old_dtype != "object" else raw_col
+        return _column_hash(simulated_old) == old_col_hash
 
     return False
 
 
+def _load_checkout_api():
+    src = str(ROOT / "src")
+    if src not in sys.path:
+        sys.path.insert(0, src)
+    import messy_xlsx as current_api
+
+    return current_api
+
+
+def _verify_frame_pair(path, sheet_name, norm_df, old_sub, new_sub, prefix=""):
+    """Verify candidate fingerprint matches norm_df and every changed column is proven."""
+    expected_new = {f"{prefix}{k}": v for k, v in _frame(norm_df).items()}
+    if expected_new != new_sub:
+        return False
+    cols = _extract_changed_columns(old_sub, new_sub, prefix=prefix)
+    if not cols:
+        return False
+    raw_df = _independent_raw_frame(path, sheet_name)
+    if raw_df is None or raw_df.shape != norm_df.shape:
+        return False
+    for pos, old_dt, new_dt in cols:
+        old_col_hash = old_sub.get(f"{prefix}column {pos}")
+        if not _verify_date_normalization_column(
+            raw_df.iloc[:, pos],
+            norm_df.iloc[:, pos],
+            str(norm_df.columns[pos]),
+            old_dt,
+            new_dt,
+            old_col_hash,
+        ):
+            return False
+    return True
+
+
 def _verify_case_date_fixes(path, old_case, new_case):
     """Accept only independently proven date-normalization fixes on normalized DataFrame calls."""
-    import messy_xlsx as current_api
+    current_api = _load_checkout_api()
 
     changed_calls = [
         k for k in old_case.keys() | new_case.keys() if old_case.get(k) != new_case.get(k)
@@ -275,77 +357,45 @@ def _verify_case_date_fixes(path, old_case, new_case):
 
     with current_api.MessyWorkbook(path) as wb:
         sheet_names = wb.sheet_names
-        raw_cache = {}
-        norm_cache = {}
 
-        def _frames_for(sheet_name):
-            if sheet_name not in raw_cache:
-                raw_cache[sheet_name] = wb.to_dataframe(
-                    sheet_name, config=current_api.SheetConfig(normalize=False)
-                )
-                norm_cache[sheet_name] = wb.to_dataframe(sheet_name)
-            return raw_cache[sheet_name], norm_cache[sheet_name]
-
-        for call in changed_calls:
-            old_val, new_val = old_case.get(call), new_case.get(call)
-            if call.startswith("direct "):
-                idx = int(call.split()[1])
-                cols = _extract_changed_columns(old_val, new_val)
-                if not cols:
+    for call in changed_calls:
+        old_val, new_val = old_case.get(call), new_case.get(call)
+        if call.startswith("direct "):
+            idx = int(call.split()[1])
+            norm_df = current_api.read_excel(path, sheet_names[idx])
+            if not _verify_frame_pair(path, sheet_names[idx], norm_df, old_val, new_val):
+                return False
+        else:
+            if not isinstance(old_val, dict) or not isinstance(new_val, dict):
+                return False
+            if old_val.get("order") != new_val.get("order"):
+                return False
+            changed_subkeys = [
+                k for k in old_val.keys() | new_val.keys() if old_val.get(k) != new_val.get(k)
+            ]
+            sheet_indices = set()
+            for key in changed_subkeys:
+                parts = key.split()
+                if len(parts) < 3 or parts[0] != "sheet":
                     return False
-                raw_df, norm_df = _frames_for(sheet_names[idx])
-                for pos, old_dt, new_dt in cols:
-                    if not _verify_date_normalization_column(
-                        raw_df.iloc[:, pos],
-                        norm_df.iloc[:, pos],
-                        str(norm_df.columns[pos]),
-                        old_dt,
-                        new_dt,
-                    ):
-                        return False
+                sheet_indices.add(int(parts[1]))
+            if call == "bulk":
+                frames = list(current_api.read_all_sheets(path).items())
             else:
-                # Mapping calls ("bulk" or "tables N"): validate every changed sub-frame ("sheet K ...")
-                if not isinstance(old_val, dict) or not isinstance(new_val, dict):
-                    return False
-                if old_val.get("order") != new_val.get("order"):
-                    return False
-                changed_subkeys = [
-                    k for k in old_val.keys() | new_val.keys() if old_val.get(k) != new_val.get(k)
+                tab_idx = int(call.split()[1])
+                frames = [
+                    (sheet_names[tab_idx], frame)
+                    for frame in current_api.read_excel_tables(path, sheet_names[tab_idx])
                 ]
-                sheet_indices = set()
-                for key in changed_subkeys:
-                    parts = key.split()
-                    if len(parts) < 3 or parts[0] != "sheet":
-                        return False
-                    sheet_indices.add(int(parts[1]))
-                if call == "bulk":
-                    bulk_frames = list(current_api.read_all_sheets(path).items())
-                else:
-                    tab_idx = int(call.split()[1])
-                    bulk_frames = [
-                        (sheet_names[tab_idx], frame)
-                        for frame in current_api.read_excel_tables(path, sheet_names[tab_idx])
-                    ]
-                for sub_i in sheet_indices:
-                    prefix = f"sheet {sub_i} "
-                    sub_old = {k: v for k, v in old_val.items() if k.startswith(prefix)}
-                    sub_new = {k: v for k, v in new_val.items() if k.startswith(prefix)}
-                    cols = _extract_changed_columns(sub_old, sub_new, prefix=prefix)
-                    if not cols:
-                        return False
-                    sheet_name, norm_df = bulk_frames[sub_i]
-                    raw_df, _ = _frames_for(sheet_name)
-                    if len(raw_df) != len(norm_df) or list(raw_df.columns) != list(norm_df.columns):
-                        return False
-                    for pos, old_dt, new_dt in cols:
-                        if not _verify_date_normalization_column(
-                            raw_df.iloc[:, pos],
-                            norm_df.iloc[:, pos],
-                            str(norm_df.columns[pos]),
-                            old_dt,
-                            new_dt,
-                        ):
-                            return False
+            for sub_i in sheet_indices:
+                prefix = f"sheet {sub_i} "
+                sub_old = {k: v for k, v in old_val.items() if k.startswith(prefix)}
+                sub_new = {k: v for k, v in new_val.items() if k.startswith(prefix)}
+                sheet_name, norm_df = frames[sub_i]
+                if not _verify_frame_pair(
+                    path, sheet_name, norm_df, sub_old, sub_new, prefix=prefix
+                ):
+                    return False
     return True
 
 
@@ -450,21 +500,19 @@ def test_reference_wheel_is_verified_before_import(tmp_path):
 
 
 def test_date_fix_verifier_accepts_proven_fixes_and_rejects_regressions(tmp_path):
-    """Date-normalization verifier proves raw values + header semantics and blocks regressions."""
+    """Date-normalization verifier proves raw values + hashes and blocks all regression smuggling."""
     path = tmp_path / "dates.xlsx"
     wb = openpyxl.Workbook()
     ws = wb.active
-    ws.append(["days_outstanding", "entered_stage_datetime", "invoice_date"])
-    ws.append([120, "2024-10-01 07:44:00", "2024-01-28"])
-    ws.append([338, "2024-10-03 19:18:00", "2024-03-03"])
+    ws.append(["days_outstanding", "entered_stage_datetime", "invoice_date", "label"])
+    ws.append([120, "2024-10-01 07:44:00", "2024-01-28", "alpha"])
+    ws.append([338, "2024-10-03 19:18:00", "2024-03-03", "beta"])
     wb.save(path)
     wb.close()
 
     import messy_xlsx as api
 
     actual = api.read_excel(path)
-    # Simulated v0.13.0 output where days_outstanding was corrupted into 1900s dates
-    # and entered_stage_datetime stayed raw strings.
     old_df = actual.copy()
     old_df["days_outstanding"] = pd.to_datetime(
         old_df["days_outstanding"], unit="D", origin="1899-12-30"
@@ -478,14 +526,29 @@ def test_date_fix_verifier_accepts_proven_fixes_and_rejects_regressions(tmp_path
     )
     assert changes == [] and fixes == 1
 
-    # Regression: turning a genuine date column (invoice_date) into int64 must be REJECTED!
-    regressed_old = actual.copy()
+    # Regression 1: turning a genuine date column (invoice_date) into int64 must be REJECTED
     regressed_new = actual.copy()
     regressed_new["invoice_date"] = pd.Series([1, 2], dtype="int64")
     changes_reg, fixes_reg = _compare_cases(
-        [path], [{"direct 0": _frame(regressed_old)}], [{"direct 0": _frame(regressed_new)}]
+        [path], [{"direct 0": _frame(actual)}], [{"direct 0": _frame(regressed_new)}]
     )
     assert len(changes_reg) == 1 and fixes_reg == 0
+
+    # Regression 2: sibling-column dtype smuggling alongside a real fix must be REJECTED
+    smuggled = actual.copy()
+    smuggled["label"] = smuggled["label"].astype("string")
+    changes_sib, fixes_sib = _compare_cases(
+        [path], [{"direct 0": _frame(old_df)}], [{"direct 0": _frame(smuggled)}]
+    )
+    assert len(changes_sib) == 1 and fixes_sib == 0
+
+    # Regression 3: corrupted candidate values in the changed column must be REJECTED
+    corrupted = actual.copy()
+    corrupted["days_outstanding"] = pd.Series([999999, 888888], dtype="int64")
+    changes_cor, fixes_cor = _compare_cases(
+        [path], [{"direct 0": _frame(old_df)}], [{"direct 0": _frame(corrupted)}]
+    )
+    assert len(changes_cor) == 1 and fixes_cor == 0
 
 
 if __name__ == "__main__":

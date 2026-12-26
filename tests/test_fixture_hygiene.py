@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import xml.etree.ElementTree as ET
 import zipfile
@@ -25,25 +26,48 @@ SECRET_RE = re.compile(
 )
 LOCAL_PATH_RE = re.compile(r"(?:/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|C:\\Users\\)")
 
-# Previously scrubbed personal/corporate/ERP tokens that must never regress into tests.
-FORBIDDEN_SCRUBBED_TOKENS = (
-    "Ahmad Zaki bin Hassan",
-    "Siti Nurhaliza binti Mohamed",
-    "Tan Ah Kow",
-    "Kopitiam Kita Sdn Bhd",
-    "Bosch Asia Pacific",
-    "Dyson Manufacturing",
-    "Intel Equipment Supplier",
-    "Petronas Fabrication",
-    "Alcan Metals",
-    "Southern Steel",
-    "TP04820011024-404",
-    "1800006680021002554",
-    "886-11285432-OP",
-    "PR24070163",
-    "PR25030467",
-    "Data 21.10pm",
+# Truncated SHA-256 digests (casefolded UTF-8) of previously scrubbed personal,
+# corporate, and ERP tokens so regressions are blocked without storing raw tokens.
+_FORBIDDEN_TOKEN_HASHES = frozenset(
+    {
+        "dd891379de962f4d",
+        "fc052294535923cc",
+        "e670bc7764a951ce",
+        "8de983a9d5e24da9",
+        "c464050043bcb022",
+        "4d3b80c03ab02e5e",
+        "bd3faa0317971fda",
+        "88da73b96302299b",
+        "92830f1c1e21fff0",
+        "0ae7701c29861070",
+        "1d189f43d0e96df0",
+        "7470a8a58bc7c1c5",
+        "80c92a7fc87aa2ff",
+        "18f61d8a40892fb1",
+        "6e8e5682b64bd835",
+        "633ba7cfc698b092",
+    }
 )
+_QUOTED_LITERAL_RE = re.compile(r"""(['"])([^'"\n]{4,80})\1""")
+_XML_TEXT_RE = re.compile(r">([^<]{4,120})<")
+
+
+def _token_digest(text: str) -> str:
+    return hashlib.sha256(text.strip().casefold().encode("utf-8")).hexdigest()[:16]
+
+
+def _has_forbidden_token(text: str) -> bool:
+    """Check candidate spans and 1..4-word n-grams against hashed scrubbed tokens."""
+    if _token_digest(text) in _FORBIDDEN_TOKEN_HASHES:
+        return True
+    words = text.split()
+    n = len(words)
+    for size in (1, 2, 3, 4):
+        for i in range(n - size + 1):
+            candidate = " ".join(words[i : i + size])
+            if _token_digest(candidate) in _FORBIDDEN_TOKEN_HASHES:
+                return True
+    return False
 
 
 def _iter_xml_text(archive: zipfile.ZipFile) -> list[tuple[str, str]]:
@@ -108,23 +132,22 @@ def test_committed_xlsx_fixtures_have_no_pii_secrets_or_scrubbed_regressions():
                 assert not SECRET_RE.search(text), f"Secret-like pattern in {fixture.name}:{member}"
                 assert not LOCAL_PATH_RE.search(text), f"Local path in {fixture.name}:{member}"
 
-                for token in FORBIDDEN_SCRUBBED_TOKENS:
-                    assert token not in text, (
-                        f"Scrubbed token {token!r} reappeared in {fixture.name}:{member}"
+                for match in _XML_TEXT_RE.finditer(text):
+                    assert not _has_forbidden_token(match.group(1)), (
+                        f"Previously scrubbed token reappeared in {fixture.name}:{member}"
                     )
 
 
 def test_python_tests_contain_no_secrets_local_paths_or_scrubbed_erp_tokens():
     """Guard test source files against leaked local paths, secrets, or scrubbed ERP identifiers."""
-    self_path = Path(__file__).resolve()
     for py_file in sorted(TESTS_ROOT.glob("**/*.py")):
-        if py_file.resolve() == self_path:
-            continue
         content = py_file.read_text(encoding="utf-8")
         assert not SECRET_RE.search(content), f"Secret-like token in {py_file}"
         assert not LOCAL_PATH_RE.search(content), f"Hardcoded local path in {py_file}"
-        for token in FORBIDDEN_SCRUBBED_TOKENS:
-            assert token not in content, f"Scrubbed token {token!r} reappeared in {py_file}"
+        for match in _QUOTED_LITERAL_RE.finditer(content):
+            assert not _has_forbidden_token(match.group(2)), (
+                f"Previously scrubbed token reappeared in {py_file}"
+            )
 
 
 def test_malformed_fixtures_preserve_their_intentional_defects():

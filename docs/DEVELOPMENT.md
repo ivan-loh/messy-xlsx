@@ -34,7 +34,7 @@ Canonical daily commands (`Install`, `Run`, `Test`, `Lint / Format`, `Build / Ve
 | Security checks | `bandit -r src/messy_xlsx/ -c pyproject.toml --severity-level medium && pip-audit` | Mirrors CI `security` job |
 | Docs strict build | `make docs-build` (`mkdocs build --strict`) | Requires `.[docs]` extra; builds `docs/site/` |
 | Release parity vs baseline | `make test-release-parity` | Compares committed `.xlsx` fixtures against baseline release |
-| Build & artifact verify | `python -m build && twine check dist/* && make test-artifacts && python tests/package_smoke.py` | Enforces exact wheel/sdist allowlist |
+| Build & artifact verify | `python -m build && twine check dist/* && make test-artifacts && python tests/package_smoke.py --allow-editable` | Enforces exact wheel/sdist allowlist (install built wheel in a fresh venv to run `package_smoke.py` without `--allow-editable`) |
 | Benchmarks | `make benchmark` | Runs `tests/test_performance/` with `--benchmark-only` |
 | Full pre-PR verify | `make ci && make docs-build && make harness` | Superset gate before PR handoff |
 

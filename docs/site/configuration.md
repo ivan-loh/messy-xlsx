@@ -274,11 +274,13 @@ classes; pass enum members rather than raw strings.
 | `CACHED_WITH_FALLBACK` | `"fallback"` | Default. Returns a non-null cached value; otherwise attempts live evaluation. |
 | `ALWAYS_EVALUATE` | `"evaluate"` | Attempts live evaluation even when a cached value exists. |
 
-Live evaluation is optional and requires an installed formula backend from the
-`formulas` extra. It is loaded for path-backed workbooks. Formula coverage is
-limited by those backends; this library is not a complete Excel calculation
-engine. When no backend can produce a value, `unsupported_value` is returned,
-or `UnsupportedFunctionError` is raised when `raise_on_unsupported=True`.
+Live evaluation is optional and requires the `formulas` extra
+(`pip install messy-xlsx[formulas]`). It supports both path-backed workbooks
+and binary streams (`BytesIO`, etc.), and blocks external workbook links to
+`#REF!`. Formula coverage is limited by the `formulas` backend; this library
+is not a complete Excel calculation engine. When no backend can produce a
+value, `unsupported_value` is returned, or `UnsupportedFunctionError` is raised
+when `raise_on_unsupported=True`.
 
 `CellValue.formula` retains the original expression independently of the
 resolved `CellValue.value`.
