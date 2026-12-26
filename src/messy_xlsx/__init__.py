@@ -9,6 +9,7 @@ from typing import Any
 import pandas as pd
 
 from messy_xlsx._ooxml import formula_cache_counts
+from messy_xlsx._source import SourceInput
 from messy_xlsx._worksheet import share_workbook
 from messy_xlsx.enums import (
     DataType,
@@ -98,14 +99,16 @@ __all__ = [
 # ============================================================================
 
 
-def read_excel(file_path: str, sheet: str | None = None, **config_kwargs: Any) -> pd.DataFrame:
+def read_excel(
+    file_path: SourceInput, sheet: str | None = None, **config_kwargs: Any
+) -> pd.DataFrame:
     """Quick function to read an Excel file to a pandas DataFrame."""
     config = SheetConfig(**config_kwargs) if config_kwargs else None
     with share_workbook(), MessyWorkbook(file_path, sheet_config=config) as wb:
         return wb.to_dataframe(sheet=sheet)
 
 
-def read_excel_tables(file_path: str, sheet: str | None = None) -> list[pd.DataFrame]:
+def read_excel_tables(file_path: SourceInput, sheet: str | None = None) -> list[pd.DataFrame]:
     """Read all detected tables from a sheet."""
     with share_workbook(), MessyWorkbook(file_path) as wb:
         name = sheet or wb.sheet_names[0]
@@ -113,7 +116,7 @@ def read_excel_tables(file_path: str, sheet: str | None = None) -> list[pd.DataF
             return [table.to_dataframe() for table in wb.get_sheet(name).tables]
 
 
-def analyze_structure(file_path: str, sheet: str | None = None) -> StructureInfo:
+def analyze_structure(file_path: SourceInput, sheet: str | None = None) -> StructureInfo:
     """Analyze and return structure info without loading data."""
     with share_workbook(), MessyWorkbook(file_path) as wb:
         return wb.get_structure(sheet or wb.sheet_names[0])

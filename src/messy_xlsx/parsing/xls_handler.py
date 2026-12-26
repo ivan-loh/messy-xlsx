@@ -4,9 +4,14 @@
 # Imports
 # ============================================================================
 
+from __future__ import annotations
+
+import io
 from collections.abc import Iterator
 from contextlib import ExitStack, closing, contextmanager
+from typing import Any
 
+import numpy as np
 import pandas as pd
 from python_calamine import CalamineError
 
@@ -17,6 +22,130 @@ from messy_xlsx.parsing.base_handler import (
     FormatHandler,
     ParseOptions,
 )
+
+# ============================================================================
+# Direct xlrd fallback helpers (pandas 4.0 removes pd.ExcelFile engine="xlrd")
+# ============================================================================
+
+
+def _convert_xlrd_cell(cell_type: int, value: Any, datemode: int, xlrd_mod: Any) -> Any:
+    """Convert one xlrd cell to the same Python scalar representation as Calamine."""
+    if cell_type in (xlrd_mod.XL_CELL_EMPTY, xlrd_mod.XL_CELL_BLANK, xlrd_mod.XL_CELL_ERROR):
+        return np.nan
+    if cell_type == xlrd_mod.XL_CELL_NUMBER:
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        return value
+    if cell_type == xlrd_mod.XL_CELL_DATE:
+        try:
+            dt_val = xlrd_mod.xldate_as_datetime(value, datemode)
+        except (OverflowError, ValueError):
+            return value
+        if isinstance(value, (int, float)) and 0 <= value < 1.0:
+            return dt_val.time()
+        return dt_val
+    if cell_type == xlrd_mod.XL_CELL_BOOLEAN:
+        return bool(value)
+    return value
+
+
+def _unique_xls_headers(raw_header: list[Any]) -> list[str]:
+    """Match pandas.read_excel header naming for empty and duplicate labels."""
+    counts: dict[str, int] = {}
+    used: set[str] = set()
+    names: list[str] = []
+    for idx, val in enumerate(raw_header):
+        is_empty = val is None or val == "" or (isinstance(val, float) and np.isnan(val))
+        base = f"Unnamed: {idx}" if is_empty else str(val)
+        if base not in used:
+            counts[base] = 0
+            used.add(base)
+            names.append(base)
+            continue
+        suffix = counts.get(base, 0) + 1
+        candidate = f"{base}.{suffix}"
+        while candidate in used:
+            suffix += 1
+            candidate = f"{base}.{suffix}"
+        counts[base] = suffix
+        used.add(candidate)
+        names.append(candidate)
+    return names
+
+
+def _apply_na_tokens(rows: list[list[Any]], na_tokens: frozenset[str]) -> list[list[Any]]:
+    """Replace configured missing-value text tokens with NaN."""
+    return [
+        [np.nan if isinstance(val, str) and val in na_tokens else val for val in row]
+        for row in rows
+    ]
+
+
+class _XlrdBook:
+    """Thin resource-managed wrapper around ``xlrd.Book`` matching ``pd.ExcelFile``."""
+
+    def __init__(self, book: Any, xlrd_mod: Any) -> None:
+        self._book = book
+        self._xlrd = xlrd_mod
+
+    @property
+    def sheet_names(self) -> list[str]:
+        return list(self._book.sheet_names())
+
+    def close(self) -> None:
+        self._book.release_resources()
+
+    def parse_sheet(self, sheet: str | int, options: ParseOptions) -> pd.DataFrame:
+        ws = (
+            self._book.sheet_by_index(sheet)
+            if isinstance(sheet, int)
+            else self._book.sheet_by_name(sheet)
+        )
+        if ws.nrows == 0 or ws.ncols == 0:
+            return pd.DataFrame()
+
+        datemode = self._book.datemode
+        xlrd_mod = self._xlrd
+        rows = [
+            [
+                _convert_xlrd_cell(ws.cell_type(r, c), ws.cell_value(r, c), datemode, xlrd_mod)
+                for c in range(ws.ncols)
+            ]
+            for r in range(ws.nrows)
+        ]
+
+        if options.skip_rows > 0:
+            rows = rows[options.skip_rows :]
+
+        na_tokens = frozenset(["", *options.na_values])
+        if options.header_rows == 1:
+            if not rows:
+                return pd.DataFrame()
+            columns = _unique_xls_headers(rows[0])
+            data_rows = rows[1:]
+            if options.skip_footer > 0:
+                data_rows = data_rows[: -options.skip_footer]
+            data_rows = _apply_na_tokens(data_rows, na_tokens)
+            return pd.DataFrame(data_rows, columns=columns)
+
+        if options.skip_footer > 0:
+            rows = rows[: -options.skip_footer]
+        rows = _apply_na_tokens(rows, na_tokens)
+        return pd.DataFrame(rows)
+
+
+def _open_xlrd_book(source: SourceHandle, primary_error: Exception) -> _XlrdBook:
+    """Open an XLS source directly via optional ``xlrd`` without pandas' deprecated wrapper."""
+    try:
+        import xlrd
+    except ImportError:
+        raise primary_error from None
+    raw = source.read_bytes()
+    if not raw:
+        raise ValueError("Empty XLS stream")
+    book = xlrd.open_workbook(file_contents=raw, formatting_info=False, logfile=io.StringIO())
+    return _XlrdBook(book, xlrd)
+
 
 # ============================================================================
 # Core
@@ -47,19 +176,16 @@ class XLSHandler(FormatHandler):
                 source.close()
 
     @contextmanager
-    def _open_book(self, source: SourceHandle) -> Iterator[pd.ExcelFile]:
-        """Try Calamine first, then borrow the source afresh for optional xlrd."""
+    def _open_book(self, source: SourceHandle) -> Iterator[pd.ExcelFile | _XlrdBook]:
+        """Try Calamine first, then fall back directly to optional ``xlrd``."""
         with ExitStack() as stack:
             backend = stack.enter_context(source.open_backend())
+            book: pd.ExcelFile | _XlrdBook
             try:
                 book = pd.ExcelFile(backend, engine="calamine")
             except (CalamineError, ValueError) as exc:
                 stack.close()
-                backend = stack.enter_context(source.open_backend())
-                try:
-                    book = pd.ExcelFile(backend, engine="xlrd")
-                except ImportError:
-                    raise exc from None
+                book = _open_xlrd_book(source, exc)
             with closing(book):
                 yield book
 
@@ -72,16 +198,19 @@ class XLSHandler(FormatHandler):
         """Keep text IDs and missing tokens available until normalization."""
         try:
             with self._open_book(source) as book:
-                df = pd.read_excel(
-                    book,
-                    sheet_name=sheet or 0,
-                    skiprows=options.skip_rows,
-                    skipfooter=options.skip_footer,
-                    na_values=["", *options.na_values],
-                    keep_default_na=False,
-                    dtype=object,
-                    header=0 if options.header_rows == 1 else None,
-                )
+                if isinstance(book, _XlrdBook):
+                    df = book.parse_sheet(sheet or 0, options)
+                else:
+                    df = pd.read_excel(
+                        book,
+                        sheet_name=sheet or 0,
+                        skiprows=options.skip_rows,
+                        skipfooter=options.skip_footer,
+                        na_values=["", *options.na_values],
+                        keep_default_na=False,
+                        dtype=object,
+                        header=0 if options.header_rows == 1 else None,
+                    )
         except PermissionError as e:
             raise FileError(
                 f"Permission denied: {source.description}",

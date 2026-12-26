@@ -8,6 +8,7 @@ import codecs
 import csv
 import io
 import re
+import struct
 import zipfile
 from itertools import islice
 from pathlib import Path
@@ -43,15 +44,19 @@ def mask_quoted_fields(sample: str) -> str:
     return re.sub(r'(^|[,;|\t\r\n])"(?:[^"]|"")*(?:"|\Z)', r'\1""', sample.lstrip("\ufeff"))
 
 
-def is_delimited_table(path: Path) -> bool:
+def is_delimited_table(source: Path | SourceHandle) -> bool:
     """Require multiple complete records before overriding an Excel extension."""
-    return excel_content_type(path) == "csv"
+    return excel_content_type(source) == "csv"
 
 
-def excel_content_type(path: Path) -> str | None:
+def excel_content_type(source: Path | SourceHandle) -> str | None:
     """Choose a preview reader from the same signatures used for workbook reads."""
-    with path.open("rb") as stream:
-        sample = stream.read(HEADER_SIZE + 1)
+    if isinstance(source, SourceHandle):
+        with source.open_binary() as stream:
+            sample = bytes(stream.read(HEADER_SIZE + 1))
+    else:
+        with source.open("rb") as stream:
+            sample = stream.read(HEADER_SIZE + 1)
     for signature, family in SIGNATURES.items():
         if sample.startswith(signature):
             return "xlsx" if family == "zip_based" else "xls"
@@ -66,7 +71,7 @@ def _is_delimited_sample(sample: bytes) -> bool:
         )
     except UnicodeError:
         return False
-    if "\x00" in text or text.lstrip().startswith(("<", "{", "[", "%PDF")):
+    if "\x00" in text or text.lstrip("\ufeff").lstrip().startswith(("<", "{", "[", "%PDF")):
         return False
     # A bounded read can cut a quoted field or a record in half.
     if len(sample) > HEADER_SIZE:
@@ -79,6 +84,47 @@ def _is_delimited_sample(sample: bytes) -> bool:
             continue
         if len(widths) >= 2 and widths[0] > 1 and len(set(widths)) == 1:
             return True
+    return False
+
+
+def _ole2_next_sector(
+    stream: object, sector: int, sector_size: int, fat_sectors: list[int], fat_per_sector: int
+) -> int:
+    fat_idx, offset_in_fat = divmod(sector, fat_per_sector)
+    if fat_idx >= len(fat_sectors):
+        return 0xFFFFFFFE
+    fat_offset = (fat_sectors[fat_idx] + 1) * sector_size + offset_in_fat * 4
+    stream.seek(fat_offset)  # type: ignore[attr-defined]
+    raw = bytes(stream.read(4))  # type: ignore[attr-defined]
+    if len(raw) < 4:
+        return 0xFFFFFFFE
+    return int(struct.unpack("<I", raw)[0])
+
+
+def _scan_ole2_directory(
+    stream: object,
+    sector_size: int,
+    dir_sector: int,
+    fat_sectors: list[int],
+    fat_per_sector: int,
+) -> bool:
+    """Follow at most 128 CFB directory sectors looking for an EncryptionInfo stream."""
+    visited: set[int] = set()
+    sector = dir_sector
+    while sector < 0xFFFFFFFC and sector not in visited and len(visited) < 128:
+        visited.add(sector)
+        stream.seek((sector + 1) * sector_size)  # type: ignore[attr-defined]
+        block = bytes(stream.read(sector_size))  # type: ignore[attr-defined]
+        if len(block) < 128:
+            break
+        for pos in range(0, len(block) - 127, 128):
+            obj_type = block[pos + 66]
+            name_len = struct.unpack_from("<H", block, pos + 64)[0]
+            if obj_type == 2 and 2 <= name_len <= 64:
+                name = block[pos : pos + name_len - 2].decode("utf-16-le", errors="ignore")
+                if name == "EncryptionInfo":
+                    return True
+        sector = _ole2_next_sector(stream, sector, sector_size, fat_sectors, fat_per_sector)
     return False
 
 
@@ -188,10 +234,41 @@ class FormatDetector:
         if format_family == "zip_based":
             return self._analyze_zip_format(handle)
         if format_family == "ole2":
+            if self._ole2_has_encryption_info(handle):
+                return FormatInfo(
+                    format_type="xlsx",
+                    confidence=0.95,
+                    version="Encrypted Office Open XML",
+                    is_encrypted=True,
+                )
             return FormatInfo(format_type="xls", confidence=0.95, version="OLE2 Compound Document")
         if format_family.startswith("xls_biff"):
             return FormatInfo(format_type="xls", confidence=0.95, version=format_family.upper())
         return FormatInfo(format_type="unknown", confidence=0.0)
+
+    @staticmethod
+    def _ole2_has_encryption_info(handle: SourceHandle) -> bool:
+        """Inspect OLE2 CFB directory entries for MS-OFFCRYPTO EncryptionInfo stream."""
+        try:
+            with handle.open_binary() as stream:
+                header = bytes(stream.read(512))
+                if len(header) < 512:
+                    return False
+                byte_order, sector_shift = struct.unpack_from("<HH", header, 28)
+                if byte_order != 0xFFFE or sector_shift not in (9, 12):
+                    return False
+                sector_size = 1 << sector_shift
+                dir_sector = struct.unpack_from("<I", header, 48)[0]
+                difat = struct.unpack_from("<109I", header, 76)
+                fat_sectors = [s for s in difat if s < 0xFFFFFFFC]
+                if not fat_sectors:
+                    return False
+                fat_per_sector = sector_size // 4
+                return _scan_ole2_directory(
+                    stream, sector_size, dir_sector, fat_sectors, fat_per_sector
+                )
+        except (OSError, ValueError, struct.error):
+            return False
 
     def _analyze_zip_format(self, handle: SourceHandle) -> FormatInfo:
         """Analyze a ZIP-based source without sharing its cursor."""

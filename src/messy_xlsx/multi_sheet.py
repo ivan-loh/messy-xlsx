@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 
+from messy_xlsx._source import PathInput
 from messy_xlsx._worksheet import share_workbook
 from messy_xlsx.detection.format_detector import excel_content_type
 from messy_xlsx.detection.header_detector import detect_header_row, looks_like_pivot
@@ -115,7 +116,7 @@ class _LegacyRawHandler:
     def __init__(self, reader: FormatHandler):
         self.reader = reader
 
-    def parse(self, file_source: str | Path, sheet: str, options: ParseOptions) -> pd.DataFrame:
+    def parse(self, file_source: PathInput, sheet: str, options: ParseOptions) -> pd.DataFrame:
         if isinstance(self.reader, CSVHandler):
             options = replace(options, _raw_csv=True)
         frame = self.reader.parse(Path(file_source), sheet, options)
@@ -137,7 +138,7 @@ class MultiSheetParser:
     - Column name cleaning for BigQuery compatibility
     """
 
-    def __init__(self, file_path: str | Path, options: MultiSheetOptions | None = None):
+    def __init__(self, file_path: PathInput, options: MultiSheetOptions | None = None) -> None:
         """
         Initialize parser.
 
@@ -234,8 +235,10 @@ class MultiSheetParser:
         return results
 
     def _selected_names(self, workbook: "MessyWorkbook") -> Iterator[str]:
-        selected = set(self.options.sheets or ())
-        return (name for name in workbook.sheet_names if not selected or name in selected)
+        if self.options.sheets is None:
+            return iter(workbook.sheet_names)
+        selected = set(self.options.sheets)
+        return (name for name in workbook.sheet_names if name in selected)
 
     def _skip(self, info: SheetInfo) -> bool:
         return bool(
@@ -427,7 +430,7 @@ class MultiSheetParser:
 
 
 def read_all_sheets(
-    file_path: str | Path,
+    file_path: PathInput,
     **options_kwargs: Any,
 ) -> dict[str, pd.DataFrame]:
     """
@@ -456,7 +459,7 @@ def read_all_sheets(
     return parser.parse_all()
 
 
-def analyze_excel(file_path: str | Path) -> list[SheetInfo]:
+def analyze_excel(file_path: PathInput) -> list[SheetInfo]:
     """
     Analyze an Excel file's structure without loading data.
 

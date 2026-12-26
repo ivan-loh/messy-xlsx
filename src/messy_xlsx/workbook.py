@@ -9,14 +9,23 @@ import re
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from functools import cached_property
+from io import BytesIO
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Literal, overload
 
 import openpyxl
 import pandas as pd
+from openpyxl.utils import range_boundaries
+from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
 
 from messy_xlsx._excel_reader import load_workbook
-from messy_xlsx._source import BackendSource, SourceHandle, describe_source
+from messy_xlsx._source import (
+    _OOXML_SUFFIXES,
+    BackendSource,
+    SourceHandle,
+    SourceInput,
+    describe_source,
+)
 from messy_xlsx._worksheet import share_workbook, share_worksheet
 from messy_xlsx.cache import get_structure_cache
 from messy_xlsx.detection.format_detector import is_delimited_table
@@ -50,12 +59,12 @@ class MessyWorkbook:
 
     def __init__(
         self,
-        file_path_or_buffer: str | Path | BinaryIO,
+        file_path_or_buffer: SourceInput,
         sheet_config: SheetConfig | None = None,
         formula_config: FormulaConfig | None = None,
         filename: str | None = None,
         registry: HandlerRegistry | None = None,
-    ):
+    ) -> None:
         """Open an Excel file for parsing.
 
         Args:
@@ -81,6 +90,7 @@ class MessyWorkbook:
                 file_path=file_desc,
             ) from e
         self._sheets: dict[str, MessySheet] = {}
+        self._closed = False
         self._formula_loaded = False
         self._wb: openpyxl.Workbook | None = None
         self._cached_wb: openpyxl.Workbook | None = None
@@ -88,7 +98,9 @@ class MessyWorkbook:
         self._cached_wb_source: BinaryIO | None = None
 
         try:
-            with share_workbook(enabled=self._default_registry, initializing=True):
+            with share_workbook(
+                enabled=self._default_registry, initializing=True, source=self._source_handle
+            ):
                 self._initialize_source()
         except BaseException:
             self.close()
@@ -135,17 +147,27 @@ class MessyWorkbook:
                 detected_format="xlsb",
             )
 
-        # Validate extension matches detected format for Excel files
-        # This catches files with .xlsx extension but different content
-        if self._source_handle.path is not None:
-            file_ext = self._source_handle.path.suffix.lower()
+        if self._format_info.is_encrypted:
+            file_desc = self._source_handle.description
+            raise FormatError(
+                f"File is encrypted and cannot be parsed: {file_desc}",
+                file_path=str(file_desc),
+                detected_format=self._format_info.format_type,
+            )
+
+        # Validate extension matches detected format for Excel files (paths and named streams)
+        ext_source = self._source_handle.path or (
+            Path(self._source_handle.filename_hint) if self._source_handle.filename_hint else None
+        )
+        if ext_source is not None:
+            file_ext = ext_source.suffix.lower()
             excel_extensions = {".xlsx", ".xlsm", ".xltx", ".xltm", ".xls"}
             # Some exporters give delimited tables an Excel suffix. Only
             # override it with repeated structural evidence, never plain prose.
             text_table = (
                 self._format_info.format_type in ("csv", "tsv")
                 and file_ext in excel_extensions
-                and is_delimited_table(self._source_handle.path)
+                and is_delimited_table(self._source_handle)
             )
             if (
                 file_ext in excel_extensions
@@ -161,7 +183,7 @@ class MessyWorkbook:
             ):
                 raise FormatError(
                     f"File extension {file_ext} suggests Excel format, but content is {self._format_info.format_type}",
-                    file_path=str(self._source_handle.path),
+                    file_path=str(self._source_handle.description),
                     detected_format=self._format_info.format_type,
                 )
 
@@ -228,14 +250,49 @@ class MessyWorkbook:
 
         return self._sheets[name]
 
+    def _ensure_open(self) -> None:
+        handle = getattr(self, "_source_handle", None)
+        if getattr(self, "_closed", False) or (handle is not None and handle.closed):
+            raise ValueError("Workbook is closed")
+
     def to_dataframe(
         self,
         sheet: str | None = None,
         config: SheetConfig | None = None,
     ) -> pd.DataFrame:
         """Convert a sheet to a pandas DataFrame."""
+        self._ensure_open()
         sheet_name = sheet or self._sheet_names[0]
         return self._parse_sheet(sheet_name, config)
+
+    @overload
+    def to_dataframes(
+        self,
+        config: SheetConfig | None = None,
+        include_errors: Literal[False] = False,
+    ) -> dict[str, pd.DataFrame]: ...
+
+    @overload
+    def to_dataframes(
+        self,
+        config: SheetConfig | None = None,
+        *,
+        include_errors: Literal[True],
+    ) -> tuple[dict[str, pd.DataFrame], list[SheetError]]: ...
+
+    @overload
+    def to_dataframes(
+        self,
+        config: SheetConfig | None,
+        include_errors: Literal[True],
+    ) -> tuple[dict[str, pd.DataFrame], list[SheetError]]: ...
+
+    @overload
+    def to_dataframes(
+        self,
+        config: SheetConfig | None = None,
+        include_errors: bool = False,
+    ) -> dict[str, pd.DataFrame] | tuple[dict[str, pd.DataFrame], list[SheetError]]: ...
 
     def to_dataframes(
         self,
@@ -254,9 +311,10 @@ class MessyWorkbook:
             If include_errors is False (default): dict mapping sheet name to DataFrame.
             If include_errors is True: tuple of (results_dict, errors_list).
         """
+        self._ensure_open()
         result = {}
         errors: list[SheetError] = []
-        with share_workbook(enabled=self._default_registry):
+        with share_workbook(enabled=self._default_registry, source=self._source_handle):
             for name in self._sheet_names:
                 try:
                     result[name] = self._parse_sheet(name, config)
@@ -280,6 +338,7 @@ class MessyWorkbook:
 
     def get_structure(self, sheet: str | None = None) -> StructureInfo:
         """Get detected structure for a sheet."""
+        self._ensure_open()
         sheet_name = sheet or self._sheet_names[0]
         return self._analyze_structure(sheet_name, self._sheet_config)
 
@@ -290,6 +349,7 @@ class MessyWorkbook:
         col: int,
     ) -> CellValue:
         """Get a single cell value."""
+        self._ensure_open()
         self._ensure_workbook()
 
         if self._wb is None:
@@ -304,12 +364,35 @@ class MessyWorkbook:
         is_formula = False
         if hasattr(cell, "data_type") and cell.data_type == "f":
             is_formula = True
-            if (
+            if isinstance(cell.value, ArrayFormula):
+                text = cell.value.text
+                if isinstance(text, str) and text:
+                    formula = text if text.startswith("=") else f"={text}"
+                resolved_value = formula
+            elif isinstance(cell.value, DataTableFormula):
+                resolved_value = None
+            elif (
                 hasattr(cell, "value")
                 and isinstance(cell.value, str)
                 and cell.value.startswith("=")
             ):
                 formula = cell.value
+        elif getattr(ws, "array_formulae", None):
+            for anchor_coord, ref in ws.array_formulae.items():
+                try:
+                    min_col, min_row, max_col, max_row = range_boundaries(ref)
+                except ValueError:
+                    continue
+                if min_row <= row <= max_row and min_col <= col <= max_col:
+                    is_formula = True
+                    anchor_val = ws[anchor_coord].value
+                    if isinstance(anchor_val, ArrayFormula) and isinstance(anchor_val.text, str):
+                        text = anchor_val.text
+                        formula = text if text.startswith("=") else f"={text}"
+                    elif isinstance(anchor_val, str) and anchor_val.startswith("="):
+                        formula = anchor_val
+                    resolved_value = formula
+                    break
 
         if is_formula and self._formula_config.mode != FormulaEvaluationMode.DISABLED:
             cached_cell = self._get_cached_cell(sheet, row, col)
@@ -403,24 +486,32 @@ class MessyWorkbook:
         if not plan.normalize:
             return df
 
-        # Drop rows matching regex pattern
+        # Drop rows matching regex pattern (column-wise so ints never upcast to floats
+        # and pd.NA / pd.NaT never stringify to "<NA>" / "NaT").
         if plan.drop_regex and not df.empty:
             pattern = re.compile(plan.drop_regex)
-            mask = df.apply(
-                lambda row: any(
-                    bool(pattern.search(str(v)))
-                    for v in row
-                    if v is not None and not (isinstance(v, float) and pd.isna(v))
-                ),
-                axis=1,
-            )
-            df = df[~mask].reset_index(drop=True)
+            drop_mask = [False] * len(df)
+            for idx in range(df.shape[1]):
+                series = df.iloc[:, idx]
+                valid = series.notna().to_numpy(dtype=bool, na_value=False)
+                for row_i, (is_valid, val) in enumerate(zip(valid, series, strict=True)):
+                    if is_valid and not drop_mask[row_i] and pattern.search(str(val)):
+                        drop_mask[row_i] = True
+            if any(drop_mask):
+                df = df.loc[[not m for m in drop_mask]].reset_index(drop=True)
 
-        # Drop rows matching column-value conditions
+        # Drop rows matching column-value conditions without dropping pd.NA / pd.NaT rows.
         if plan.drop_conditions and not df.empty:
             for col, value in plan.drop_conditions:
                 if col is not None and col in df.columns:
-                    df = df[df[col] != value].reset_index(drop=True)
+                    target = df[col]
+                    matched = (target == value).fillna(False)
+                    drop_series = (
+                        matched.any(axis=1) if isinstance(matched, pd.DataFrame) else matched
+                    )
+                    mask = drop_series.to_numpy(dtype=bool, na_value=False)
+                    if mask.any():
+                        df = df.loc[~mask].reset_index(drop=True)
 
         return df
 
@@ -505,17 +596,20 @@ class MessyWorkbook:
             try:
                 if self._source_handle.path is not None:
                     self._formula_engine.load_workbook(self._source_handle.path)
+                else:
+                    self._formula_engine.load_workbook(BytesIO(self._source_handle.read_bytes()))
             except (OSError, ValueError, TypeError) as e:
                 logger.debug("Formula engine load failed: %s", e)
 
     def _load_cell_workbook(self, *, data_only: bool) -> tuple[Any, BinaryIO | None]:
         """Load a workbook and keep any owned stream alive for cell access."""
+        self._ensure_open()
         path = self._source_handle.path
         source: Path | BinaryIO
         owned: BinaryIO | None = None
         if path is None:
             source = owned = self._source_handle.detached_binary()
-        elif path.suffix.lower() == ".xls" and self.format_type in ("xlsx", "xlsm"):
+        elif path.suffix.lower() not in _OOXML_SUFFIXES and self.format_type in ("xlsx", "xlsm"):
             source = owned = path.open("rb")
         else:
             source = path
@@ -528,11 +622,13 @@ class MessyWorkbook:
 
     def _ensure_workbook(self) -> None:
         """Ensure openpyxl workbook is loaded."""
+        self._ensure_open()
         if self._wb is None:
             self._wb, self._wb_source = self._load_cell_workbook(data_only=False)
 
     def _get_cached_cell(self, sheet: str, row: int, col: int) -> Any:
         """Read a formula's cached result and type from a data-only workbook view."""
+        self._ensure_open()
         if self._cached_wb is None:
             self._cached_wb, self._cached_wb_source = self._load_cell_workbook(data_only=True)
         return self._cached_wb[sheet].cell(row, col)
@@ -581,6 +677,7 @@ class MessyWorkbook:
 
     def close(self) -> None:
         """Close the workbook and release resources."""
+        self._closed = True
         workbook = self._wb
         cached_workbook = self._cached_wb
         workbook_source = getattr(self, "_wb_source", None)
@@ -590,6 +687,10 @@ class MessyWorkbook:
         self._cached_wb = None
         self._wb_source = None
         self._cached_wb_source = None
+        self._formula_loaded = False
+        formula_engine = self.__dict__.pop("_formula_engine", None)
+        if formula_engine is not None:
+            formula_engine.close()
 
         close_error: BaseException | None = None
         if workbook is not None:

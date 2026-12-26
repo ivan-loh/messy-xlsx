@@ -169,3 +169,6 @@ class UnsupportedFunctionError(FormulaError):
         self.function_name = function_name
         message = f"Unsupported function: {function_name}"
         super().__init__(message, cell_ref=cell_ref, function_name=function_name, **kwargs)
+
+    def __reduce__(self) -> tuple[type["UnsupportedFunctionError"], tuple[str], dict[str, Any]]:
+        return (type(self), (self.function_name,), self.__dict__.copy())

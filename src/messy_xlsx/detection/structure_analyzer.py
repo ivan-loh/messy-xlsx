@@ -18,12 +18,19 @@ from zipfile import BadZipFile, ZipFile
 import openpyxl
 from openpyxl.cell.read_only import ReadOnlyCell
 from openpyxl.styles.stylesheet import apply_stylesheet
-from openpyxl.utils import coordinate_to_tuple, range_boundaries
-from openpyxl.xml.constants import MAX_COLUMN, SHEET_MAIN_NS
+from openpyxl.utils import column_index_from_string, coordinate_to_tuple, range_boundaries
+from openpyxl.xml.constants import MAX_COLUMN
 from python_calamine import CalamineError
 
 from messy_xlsx._excel_reader import load_workbook
-from messy_xlsx._ooxml import has_pivot_table, read_xml_part, worksheet_paths
+from messy_xlsx._ooxml import (
+    _MAX_GRID_CELLS,
+    _sheet_tags,
+    has_pivot_table,
+    read_xml_part,
+    safe_expat_parser,
+    sheet_targets,
+)
 from messy_xlsx._source import SourceHandle, SourceInput
 from messy_xlsx._window import requires_xml_text
 from messy_xlsx._worksheet import (
@@ -48,8 +55,7 @@ MAX_ANALYSIS_ROWS = 10_000
 MAX_SAMPLE_ROWS = 1_000
 
 _ROW_INDEX = re.compile(rb""" r=["']([0-9]{1,7})["']""")
-_WIDE_COLUMN = re.compile(rb""" r=["'][A-Z]{2}""")
-_VERY_WIDE_COLUMN = re.compile(rb""" r=["'][A-Z]{3}""")
+_WIDE_COL_PREFIX = re.compile(rb""" r=["']([A-Za-z]{2,3})[0-9]""")
 
 
 # ============================================================================
@@ -89,7 +95,9 @@ class _SheetSample:
         sample_count = min(MAX_SAMPLE_ROWS, end - start + 1)
         filled = [0] * (self.region["end_col"] - start_col + 1)
         blank_sample = _blank_row_sample(start, end)
+        has_non_empty = False
         for number, values in enumerate(rows, start):
+            row_non_empty = False
             if number < start + 51 or number > end - 10:
                 # Header and pivot detection need full rows. Locale detection
                 # only uses the first 21 columns of the remaining head rows.
@@ -101,10 +109,17 @@ class _SheetSample:
                 for offset, value in enumerate(values):
                     if value != "":
                         filled[offset] += 1
-            if (blank_sample is None or number in blank_sample) and all(
-                value == "" for value in values
+                        row_non_empty = True
+            elif not has_non_empty:
+                row_non_empty = any(value != "" for value in values)
+            if row_non_empty:
+                has_non_empty = True
+            if (blank_sample is None or number in blank_sample) and (
+                not row_non_empty and all(value == "" for value in values)
             ):
                 self.blank_rows.append(number)
+        if not has_non_empty:
+            self.is_empty = True
         self.sparse_columns = [
             start_col + offset for offset, count in enumerate(filled) if count < sample_count * 0.1
         ]
@@ -232,14 +247,21 @@ class StructureAnalyzer:
         with handle.open_backend() as source:
             try:
                 with ZipFile(source) as archive:
-                    targets = worksheet_paths(archive)
+                    targets = sheet_targets(archive)
                     if sheet not in targets:
                         raise StructureError(
                             f"Sheet '{sheet}' not found",
                             sheet=sheet,
                             detection_phase="sheet_lookup",
                         )
-                    target = targets[sheet]
+                    target, is_chartsheet = targets[sheet]
+                    if is_chartsheet:
+                        return _SheetSample(
+                            {"start_row": 1, "end_row": 1, "start_col": 1, "end_col": 1},
+                            is_empty=True,
+                            blank_rows=[1],
+                            sparse_columns=[1],
+                        )
                     sparse, hidden_end = self._inspect_xml(
                         archive, target, active_worksheet(handle, sheet)
                     )
@@ -285,23 +307,25 @@ class StructureAnalyzer:
 
         The second result is zero for no flags or None for an unknown bound.
         """
-        size = archive.getinfo(target).file_size
-        dimension_tag = SHEET_MAIN_NS + "}dimension"
-        data_tag = SHEET_MAIN_NS + "}sheetData"
+        size = min(archive.getinfo(target).file_size, _MAX_GRID_CELLS)
+        dimension_tags = _sheet_tags("dimension")
+        data_tags = _sheet_tags("sheetData")
 
         def scan(xml: IO[bytes]) -> tuple[bool, int | None]:
             sparse = False
-            validator = expat.ParserCreate(namespace_separator="}")
+            declared_area = 0
+            validator = safe_expat_parser()
 
             def dimension(tag: str, attrs: dict[str, str]) -> None:
                 # Calamine allocates a dense rectangle. A larger area than
                 # XML byte count warrants a sparse scan, as do small sheets
                 # whose dimensions are omitted entirely.
-                nonlocal sparse
-                if tag == dimension_tag:
+                nonlocal sparse, declared_area
+                if tag in dimension_tags:
                     left, top, right, bottom = range_boundaries(attrs.get("ref"))
-                    sparse = (right - left + 1) * (bottom - top + 1) > size
-                elif tag == data_tag:
+                    declared_area = (right - left + 1) * (bottom - top + 1)
+                    sparse = declared_area > size
+                elif tag in data_tags:
                     sparse = size <= 65536
                 else:
                     return
@@ -310,7 +334,6 @@ class StructureAnalyzer:
             validator.StartElementHandler = dimension
             height, width = 0, 26
             position = hidden_end = 0
-            full_layout = False
             carry = b""
             while block := xml.read(32768):
                 if b"\0" in block:
@@ -330,9 +353,6 @@ class StructureAnalyzer:
                     )
                 ):
                     pending.native_tables = False
-                # DTD defaults can affect rows after the final literal flag.
-                if validator.StartElementHandler is not None and b"<!DOCTYPE" in chunk:
-                    full_layout = True
                 if b"hidden" in chunk:
                     hidden_end = position
                 # Hidden sheets receive a complete Expat pass in _read_layout.
@@ -340,18 +360,21 @@ class StructureAnalyzer:
                     validator.Parse(block, False)
                     if sparse:
                         return True, None
-                # Check the last physical row even when the declared range
-                # is too small. Column-letter count bounds the possible width.
+                # Check the last physical row and exact widest column even when
+                # the declared range is too small.
                 height = max(height, max(map(int, _ROW_INDEX.findall(chunk)), default=0))
-                if width == 26 and _WIDE_COLUMN.search(chunk):
-                    width = 26 + 26**2
-                if width == 26 + 26**2 and _VERY_WIDE_COLUMN.search(chunk):
-                    width = MAX_COLUMN
+                for col_letters in set(_WIDE_COL_PREFIX.findall(chunk)):
+                    col_idx = column_index_from_string(col_letters.decode("ascii").upper())
+                    if col_idx > width:
+                        width = min(col_idx, MAX_COLUMN)
                 if height * width > size:
                     return True, None
             if not hidden_end:
                 validator.Parse(b"", True)
-            return height == 0, None if full_layout else hidden_end
+            actual_size = min(position, _MAX_GRID_CELLS)
+            if height == 0 or declared_area > actual_size or height * width > actual_size:
+                return True, None
+            return False, hidden_end
 
         return read_xml_part(archive, target, scan)
 
@@ -421,7 +444,7 @@ class StructureAnalyzer:
         occupied: set[int] = set()
         with worksheet_parser(ws) as parser:
             for number, cells in parser.parse():
-                values = {c["column"]: c["value"] for c in cells if c["value"] is not None}
+                values = {c["column"]: c["value"] for c in cells if c["value"] not in (None, "")}
                 if not values:
                     continue
                 if sample.is_empty:
@@ -458,32 +481,53 @@ class StructureAnalyzer:
         left, right = sample.region["start_col"], sample.region["end_col"]
         sample_end = min(end, start + 50)
         row = col = 0
+        has_row_r = False
+        row_hidden_idx: int | None = None
         styles: dict[tuple[int, int], int] = {}
         hidden_cols: set[int] = set()
         hidden_rows: list[int] = []
-        ns = SHEET_MAIN_NS + "}"
-        row_tag, col_tag, cell_tag, formula_tag = (ns + tag for tag in ("row", "col", "c", "f"))
+        row_tags = _sheet_tags("row")
+        col_tags = _sheet_tags("col")
+        cell_tags = _sheet_tags("c")
+        formula_tags = _sheet_tags("f")
 
         def start_element(tag: str, attrs: dict[str, str]) -> None:
-            nonlocal row, col
-            if tag == row_tag:
-                row = int(float(attrs["r"])) if "r" in attrs else row + 1
+            nonlocal row, col, has_row_r, row_hidden_idx
+            if tag in row_tags:
+                has_row_r = "r" in attrs
+                row = int(float(attrs["r"])) if has_row_r else row + 1
                 col = 0
                 if attrs.get("hidden") in {"1", "true", "True"}:
+                    row_hidden_idx = len(hidden_rows)
                     hidden_rows.append(row)
-            elif tag == col_tag and attrs.get("hidden") in {"1", "true", "True"}:
-                hidden_cols.update(range(int(attrs["min"]), min(int(attrs["max"]), MAX_COLUMN) + 1))
-            elif start <= row <= sample_end:
-                if tag == cell_tag:
-                    col = coordinate_to_tuple(attrs["r"])[1] if "r" in attrs else col + 1
+                else:
+                    row_hidden_idx = None
+            elif tag in col_tags and attrs.get("hidden") in {"1", "true", "True"}:
+                hidden_cols.update(
+                    range(max(1, int(attrs["min"])), min(int(attrs["max"]), MAX_COLUMN) + 1)
+                )
+            elif tag in cell_tags:
+                if not has_row_r and "r" in attrs:
+                    cell_row, col = coordinate_to_tuple(attrs["r"].upper())
+                    row = cell_row
+                    has_row_r = True
+                    if row_hidden_idx is not None:
+                        hidden_rows[row_hidden_idx] = row
+                    if start <= row <= sample_end and left <= col <= left + 20 and "s" in attrs:
+                        styles[row, col] = int(attrs["s"])
+                elif start <= row <= sample_end:
+                    col = coordinate_to_tuple(attrs["r"].upper())[1] if "r" in attrs else col + 1
                     if left <= col <= left + 20 and "s" in attrs:
                         styles[row, col] = int(attrs["s"])
-                elif (
-                    tag == formula_tag and row < start + 50 and left <= col <= min(right, left + 9)
-                ):
-                    sample.has_formulas = True
+            elif (
+                tag in formula_tags
+                and start <= row <= sample_end
+                and row < start + 50
+                and left <= col <= min(right, left + 9)
+            ):
+                sample.has_formulas = True
 
-        parser = expat.ParserCreate(namespace_separator="}")
+        parser = safe_expat_parser()
         parser.StartElementHandler = start_element
         if hidden_end is None:
             parser.ParseFile(xml)
@@ -709,6 +753,15 @@ class StructureAnalyzer:
                     table.has_header = table.header_row is not None
                 tables.append(table)
             start = gap[-1] + 1
+        if not tables:
+            tables.append(
+                TableInfo(
+                    start_row=region["start_row"],
+                    end_row=region["end_row"],
+                    start_col=region["start_col"],
+                    end_col=region["end_col"],
+                )
+            )
         return tables
 
     def _group_consecutive(self, numbers: list[int]) -> list[list[int]]:

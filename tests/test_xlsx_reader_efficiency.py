@@ -133,7 +133,7 @@ def test_merges_can_extend_past_last_value_and_cross_selection(strategy):
     frame = XLSXHandler().parse(
         source, "Sheet", ParseOptions(header_rows=0, merge_strategy=strategy)
     )
-    assert frame.shape == (4, 4)
+    assert frame.shape == ((2, 2) if strategy == "skip" else (4, 4))
     assert frame.iloc[1, 1] == "region"
     options = ParseOptions(cell_range="C3:D4", header_rows=0, merge_strategy=strategy)
     inside = XLSXHandler().parse(source, "Sheet", options)
@@ -141,9 +141,12 @@ def test_merges_can_extend_past_last_value_and_cross_selection(strategy):
     if strategy == "fill":
         assert inside.eq("region").all().all()
         assert frame.iloc[-1, -1] == "region"
-    else:
+    elif strategy == "first_only":
         assert inside.isna().all().all()
         assert pd.isna(frame.iloc[-1, -1])
+    else:
+        assert inside.isna().all().all()
+        assert frame.iloc[-1, -1] == "region"
 
 
 def test_sparse_range_reads_only_window_and_skips_grouped_hidden_columns(monkeypatch):

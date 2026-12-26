@@ -16,6 +16,7 @@ from openpyxl.worksheet._reader import WorkSheetParser, _cast_number
 from openpyxl.xml.constants import SHARED_STRINGS, SHEET_MAIN_NS
 
 from messy_xlsx._excel_reader import WorkbookReader
+from messy_xlsx._ooxml import _MAX_GRID_CELLS, safe_expat_parser
 from messy_xlsx._source import BackendSource, SourceHandle
 
 _NS = SHEET_MAIN_NS + "}"
@@ -61,12 +62,11 @@ class _Projection:
     ):
         self.select = select
         self.consume = consume
-        self.parser = expat.ParserCreate(namespace_separator="}")
+        self.parser = safe_expat_parser()
         self.depth = 0
 
     def parse(self, xml: IO[bytes]) -> None:
         parser = self.parser
-        parser.StartDoctypeDeclHandler = self._unsupported
         parser.StartElementHandler = self._start
         try:
             parser.ParseFile(xml)
@@ -75,10 +75,6 @@ class _Projection:
             parser.StartElementHandler = None
             parser.EndElementHandler = None
             parser.CharacterDataHandler = None
-
-    @staticmethod
-    def _unsupported(*args: Any) -> None:
-        raise ValueError("Use the regular reader for documents with a DTD")
 
     def _start(self, tag: str, attrs: dict[str, str]) -> None:
         if self.select(tag, attrs):
@@ -181,10 +177,38 @@ def _resolve_strings(reader: WorkbookReader, refs: _StringRefs, rows: list[list[
                 row[i] = values[value]
 
 
+def _resolve_cell_coords(
+    address: str | None,
+    row: int,
+    col: int,
+    row_has_r: bool,
+    top: int,
+    bottom: int,
+) -> tuple[int, int, bool, bool]:
+    """Resolve (row, col, row_has_r, in_row_band) for a `<c>` element."""
+    if not row_has_r and address:
+        if not _CELL_ADDRESS.fullmatch(address):
+            raise ValueError("Unexpected cell coordinate")
+        cell_row, cell_col = coordinate_to_tuple(address.upper())
+        if cell_row < row:
+            raise ValueError("Unordered rows")
+        return cell_row, cell_col, True, top <= cell_row <= bottom
+    if not top <= row <= bottom:
+        # Check spelling without converting every skipped coordinate.
+        # Leave unconventional addresses to the complete XML reader.
+        if address and not _CELL_ADDRESS.fullmatch(address):
+            raise ValueError("Unexpected cell coordinate")
+        return row, col, row_has_r, False
+    next_col = coordinate_to_tuple(address.upper())[1] if address else col + 1
+    return row, next_col, row_has_r, True
+
+
 def _read_cells(
     reader: WorkbookReader, target: str, bounds: tuple[int, int, int, int]
 ) -> list[list[Any]]:
     left, top, right, bottom = bounds
+    if (right - left + 1) * (bottom - top + 1) > _MAX_GRID_CELLS:
+        raise ValueError("Requested window exceeds grid limit")
     rows: list[list[Any]] = [[None] * (right - left + 1) for _ in range(top, bottom + 1)]
     refs = _StringRefs()
     wb = reader.wb
@@ -197,21 +221,18 @@ def _read_cells(
         timedelta_formats=wb._timedelta_formats,
     )
     row = col = 0
+    row_has_r = True
 
     def select(tag: str, attrs: dict[str, str]) -> bool:
-        nonlocal row, col
+        nonlocal row, col, row_has_r
         if tag == _CELL:
-            address = attrs.get("r")
-            if not top <= row <= bottom:
-                # Check spelling without converting every skipped coordinate.
-                # Leave unconventional addresses to the complete XML reader.
-                if address and not _CELL_ADDRESS.fullmatch(address):
-                    raise ValueError("Unexpected cell coordinate")
-                return False
-            col = coordinate_to_tuple(address)[1] if address else col + 1
-            return left <= col <= right
+            row, col, row_has_r, in_band = _resolve_cell_coords(
+                attrs.get("r"), row, col, row_has_r, top, bottom
+            )
+            return in_band and left <= col <= right
         if tag == _ROW:
-            number = int(attrs["r"]) if "r" in attrs else row + 1
+            row_has_r = "r" in attrs
+            number = int(attrs["r"]) if row_has_r else row + 1
             if number <= row:
                 raise ValueError("Unordered rows")
             row, col = number, 0
@@ -222,7 +243,11 @@ def _read_cells(
     def consume(node: Element) -> None:
         parser.row_counter, parser.col_counter = row, col - 1
         cell = parser.parse_cell(node)
-        rows[row - top][col - left] = None if cell["data_type"] == "e" else cell["value"]
+        target_row = cell["row"]
+        if top <= target_row <= bottom:
+            rows[target_row - top][cell["column"] - left] = (
+                None if cell["data_type"] == "e" else cell["value"]
+            )
 
     with reader.archive.open(target) as xml:
         _WindowProjection(select, consume, refs).parse(xml)
@@ -270,12 +295,12 @@ def native_table_mode(source: SourceHandle) -> Literal["plain", "dates"] | None:
                 part = reader.package.find(SHARED_STRINGS)
                 if part is None:
                     return mode
-                validator = expat.ParserCreate(namespace_separator="}")
+                validator = safe_expat_parser()
                 with reader.archive.open(part.PartName[1:]) as xml:
                     carry = b""
                     while block := xml.read(65536):
                         chunk = carry + block
-                        if requires_xml_text(chunk) or b"<!DOCTYPE" in chunk:
+                        if requires_xml_text(chunk):
                             return None
                         carry = block[-16:]
                         validator.Parse(block, False)

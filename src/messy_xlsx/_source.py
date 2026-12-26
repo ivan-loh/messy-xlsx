@@ -13,11 +13,13 @@ import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import BinaryIO, Literal, TypeAlias, cast
+from typing import IO, BinaryIO, Literal, TypeAlias, cast
 
-SourceInput: TypeAlias = str | Path | BinaryIO
+PathInput: TypeAlias = str | Path | os.PathLike[str]
+SourceInput: TypeAlias = str | Path | os.PathLike[str] | BinaryIO | IO[bytes]
 SourceIdentity: TypeAlias = tuple[Literal["path", "stream"], str | int]
 BackendSource: TypeAlias = Path | BinaryIO
+_OOXML_SUFFIXES = frozenset({".xlsx", ".xlsm", ".xltx", ".xltm"})
 
 
 def _is_readable(value: object) -> bool:
@@ -51,7 +53,7 @@ def describe_source(source: SourceInput, filename: str | None = None) -> str:
     if _is_readable(source):
         return filename or _stream_name(cast(BinaryIO, source)) or "<stream>"
     try:
-        return str(Path(cast(str | Path, source)))
+        return str(Path(cast(PathInput, source)))
     except Exception:
         return "<source>"
 
@@ -99,7 +101,7 @@ class SourceHandle:
             if not self._stream_is_seekable:
                 self._snapshot_nonseekable()
         else:
-            path = Path(cast(str | Path, source))
+            path = Path(cast(PathInput, source))
             self._path = path
             self._original = path
             self._filename_hint = filename or None
@@ -338,8 +340,8 @@ class SourceHandle:
         self._ensure_open()
         if self._path is not None:
             # Both Calamine and openpyxl use a path's suffix to choose a
-            # decoder. Use the already detected format for mislabelled OOXML.
-            if ooxml and self._path.suffix.lower() == ".xls":
+            # decoder. Use the already detected format for mislabelled or extensionless OOXML.
+            if ooxml and self._path.suffix.lower() not in _OOXML_SUFFIXES:
                 with self.open_binary() as stream:
                     yield stream
             else:

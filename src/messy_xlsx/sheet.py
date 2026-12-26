@@ -5,7 +5,7 @@
 # ============================================================================
 
 from collections.abc import Iterator
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 
@@ -27,8 +27,8 @@ class MessyTable:
     def __init__(
         self,
         sheet: "MessySheet",
-        table_info: TableInfo | dict,
-    ):
+        table_info: TableInfo | dict[str, Any],
+    ) -> None:
         """Initialize table."""
         self._sheet = sheet
 

@@ -8,14 +8,15 @@ from typing import IO, Any
 from xml.etree.ElementTree import ParseError
 from xml.parsers import expat
 
+from defusedxml.common import DefusedXmlException
+from defusedxml.ElementTree import iterparse
 from openpyxl.worksheet._reader import COL_TAG, DATA_TAG, MERGE_TAG, ROW_TAG, WorkSheetParser
 from openpyxl.worksheet.merge import MergeCells
 from openpyxl.xml.constants import MAX_COLUMN
-from openpyxl.xml.functions import iterparse
 from python_calamine import CalamineSheet, CalamineWorkbook
 
-from messy_xlsx._ooxml import repaired_xml_stream, validate_worksheet
-from messy_xlsx._source import SourceHandle
+from messy_xlsx._ooxml import _MAX_GRID_CELLS, repaired_xml_stream, validate_worksheet
+from messy_xlsx._source import _OOXML_SUFFIXES, SourceHandle
 from messy_xlsx.cache import get_structure_cache
 from messy_xlsx.exceptions import FormatError
 from messy_xlsx.models import StructureInfo
@@ -38,15 +39,25 @@ _active_book: ContextVar[_BookRead | None] = ContextVar("_active_book", default=
 
 
 @contextmanager
-def share_workbook(*, enabled: bool = True, initializing: bool = False) -> Iterator[None]:
+def share_workbook(
+    *, enabled: bool = True, initializing: bool = False, source: SourceHandle | None = None
+) -> Iterator[None]:
     """Share the native archive and string table for one operation on a path."""
     # A convenience function already owns the enclosing read. Standalone
     # construction shares only listing and validation, then releases the file.
-    if initializing and enabled and _active_book.get() is not None:
+    active = _active_book.get()
+    if (
+        initializing
+        and enabled
+        and active is not None
+        and (active.source is None or (source is not None and active.source is source))
+    ):
+        if active.source is None and source is not None:
+            active.source = source
         yield
         return
     with ExitStack() as resources:
-        token = _active_book.set(_BookRead(resources) if enabled else None)
+        token = _active_book.set(_BookRead(resources, source=source) if enabled else None)
         try:
             yield
         finally:
@@ -64,7 +75,7 @@ def native_workbook(
         book is None
         or (book.source is not None and book.source is not source)
         or path is None
-        or path.suffix.lower() == ".xls"
+        or path.suffix.lower() not in _OOXML_SUFFIXES
     ):
         open_book = loader or CalamineWorkbook.from_object
         with source.open_backend(ooxml=True) as backend, open_book(backend) as workbook:
@@ -151,10 +162,20 @@ def calamine_sheet(
     if not analyzing:
         # A separate raw preview may follow analyze_excel for the same
         # file. The path cache also checks the current file identity.
-        verified = pending is not None and pending.layout is not None
-        if not verified and source.path is not None and sheet:
-            verified = get_structure_cache().get(source.path, sheet) is not None
-        if not verified:
+        layout = pending.layout if pending is not None else None
+        if layout is None and source.path is not None and sheet:
+            layout = get_structure_cache().get(source.path, sheet)
+        if layout is not None:
+            span = (layout.data_end_row - layout.data_start_row + 1) * (
+                layout.data_end_col - layout.data_start_col + 1
+            )
+            if span > _MAX_GRID_CELLS:
+                raise FormatError(
+                    f"Worksheet cell span ({span}) exceeds grid limit ({_MAX_GRID_CELLS})",
+                    file_path=source.description,
+                    detected_format="xlsx",
+                )
+        else:
             validate_worksheet(source, sheet)
         if pending is not None and pending.decoded is not None:
             decoded, pending.decoded = pending.decoded, None
@@ -188,20 +209,36 @@ class _WorksheetParser(WorkSheetParser):
             for row in self._rows(self.source):
                 emitted += 1
                 yield row
+        except DefusedXmlException as exc:
+            raise FormatError(f"Invalid worksheet XML: {exc}", detected_format="xlsx") from exc
         except ParseError:
             # XML repair only changes the rejected tag. Preserve completed
             # rows and their shared formula state when resuming the stream.
             try:
                 with repaired_xml_stream(self.source) as clean:
                     yield from self._rows(clean, skip=emitted)
-            except (ParseError, expat.ExpatError, ValueError) as exc:
+            except (DefusedXmlException, ParseError, expat.ExpatError, ValueError) as exc:
                 raise FormatError(f"Invalid worksheet XML: {exc}", detected_format="xlsx") from exc
+
+    def parse_row(self, row: Any) -> tuple[int, list[dict[str, Any]]]:
+        """Honor explicit <c r> row numbers when <row> omits the optional r attribute."""
+        has_r = "r" in row.attrib
+        row_idx, cells = super().parse_row(row)
+        if not has_r and cells and cells[0].get("row") is not None:
+            actual_row = int(cells[0]["row"])
+            if actual_row != row_idx:
+                attrs = self.row_dimensions.pop(str(row_idx), None)
+                if attrs is not None:
+                    self.row_dimensions[str(actual_row)] = attrs
+                self.row_counter = actual_row
+                return actual_row, cells
+        return row_idx, cells
 
     def _rows(self, source: IO[bytes], skip: int = 0) -> Iterator[tuple[int, list[dict[str, Any]]]]:
         # WorkSheetParser.parse also deserializes filters, sort orders and
         # views. An unsupported display option must not invalidate the data.
         sheet_data = None
-        for event, element in iterparse(source, events=("start", "end")):
+        for event, element in iterparse(source, events=("start", "end"), forbid_dtd=True):
             if event == "start":
                 if element.tag == DATA_TAG:
                     sheet_data = element
@@ -255,7 +292,7 @@ def hidden_dimensions(parser: Any) -> tuple[set[int], set[int]]:
     columns: set[int] = set()
     for attrs in parser.column_dimensions.values():
         if attrs.get("hidden") in {"1", "true", "True"}:
-            columns.update(range(int(attrs["min"]), min(int(attrs["max"]), MAX_COLUMN) + 1))
+            columns.update(range(max(1, int(attrs["min"])), min(int(attrs["max"]), MAX_COLUMN) + 1))
     return rows, columns
 
 

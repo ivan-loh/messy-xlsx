@@ -2,11 +2,14 @@
 
 import io
 
+import pandas as pd
 import pytest
 
-from messy_xlsx.exceptions import FormatError
+from messy_xlsx.exceptions import FileError, FormatError
 from messy_xlsx.parsing.base_handler import ParseOptions
 from messy_xlsx.parsing.xls_handler import XLSHandler
+
+pytestmark = pytest.mark.contract
 
 
 def _create_xls(data, sheet_name="Sheet1", **extra_sheets):
@@ -203,3 +206,118 @@ class TestXLSHandler:
             df = workbook.to_dataframe()
 
         assert df.to_dict("list") == {"name": ["A", "B"], "value": [1, 2]}
+
+    def test_merged_cells_formulas_booleans_and_mixed_padded_text(self, tmp_path):
+        """Pin XLS behavior for merged cells, uncached formulas, booleans, and padded text IDs."""
+        xlwt = pytest.importorskip("xlwt")
+        wb = xlwt.Workbook()
+        ws = wb.add_sheet("Features")
+        ws.write(0, 0, "Code")
+        ws.write(0, 1, "Group")
+        ws.write(0, 2, "Flag")
+        ws.write(0, 3, "Calc")
+        ws.write(1, 0, "00123")
+        ws.write_merge(1, 2, 1, 1, "North")
+        ws.write(1, 2, True)
+        ws.write(1, 3, xlwt.Formula("1+2"))
+        ws.write(2, 0, 456)
+        ws.write(2, 2, False)
+        path = tmp_path / "features.xls"
+        wb.save(str(path))
+
+        df = self.handler.parse(path, "Features", ParseOptions(header_rows=1))
+        assert df["Code"].tolist() == ["00123", 456]
+        assert df["Group"].iloc[0] == "North"
+        assert pd.isna(df["Group"].iloc[1])
+        assert df["Flag"].tolist() == [True, False]
+
+    def test_corrupt_xls_missing_sheet_and_permission_errors(self, tmp_path, monkeypatch):
+        """Corrupt XLS fails validate()/parse(), falls back on get_sheet_names(), and wraps PermissionError."""
+        corrupt = tmp_path / "corrupt.xls"
+        corrupt.write_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1corrupted-ole2-body")
+
+        ok, err = self.handler.validate(corrupt)
+        assert not ok and err
+        with pytest.raises(FormatError):
+            self.handler.parse(corrupt, "Sheet1", ParseOptions())
+        assert self.handler.get_sheet_names(corrupt) == ["Sheet1"]
+
+        valid = tmp_path / "valid.xls"
+        _create_xls_file(valid, [["A"], [1]], sheet_name="RealSheet")
+        with pytest.raises(FormatError):
+            self.handler.parse(valid, "MissingSheet", ParseOptions())
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                self.handler,
+                "_open_book",
+                lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("denied")),
+            )
+            with pytest.raises(FileError, match="Permission denied"):
+                self.handler.parse(valid, "RealSheet", ParseOptions())
+            with pytest.raises(FileError, match="Permission denied"):
+                self.handler.get_sheet_names(valid)
+
+    def test_xlrd_fallback_all_cell_types_parity_and_zero_pandas4_warnings(
+        self, tmp_path, monkeypatch
+    ):
+        """Direct xlrd fallback matches Calamine across cell types and emits zero FutureWarnings."""
+        import datetime as dt
+        import warnings
+
+        xlwt = pytest.importorskip("xlwt")
+        pytest.importorskip("xlrd")
+
+        wb = xlwt.Workbook()
+        ws = wb.add_sheet("Types")
+        date_style = xlwt.XFStyle()
+        date_style.num_format_str = "YYYY-MM-DD"
+        time_style = xlwt.XFStyle()
+        time_style.num_format_str = "HH:MM:SS"
+        ws.write(0, 0, "Text")
+        ws.write(0, 1, "Int")
+        ws.write(0, 2, "Float")
+        ws.write(0, 3, "Bool")
+        ws.write(0, 4, "Date")
+        ws.write(0, 5, "Time")
+        ws.write(0, 6, "Empty")
+        ws.write(0, 7, "Text")
+        ws.write(1, 0, "00123")
+        ws.write(1, 1, 42)
+        ws.write(1, 2, 3.5)
+        ws.write(1, 3, True)
+        ws.write(1, 4, dt.date(2024, 6, 15), date_style)
+        ws.write(1, 5, dt.time(14, 30, 0), time_style)
+        ws.write(1, 7, "NA")
+        ws.write(2, 0, "")
+        ws.write(2, 1, 7)
+        ws.write(2, 2, 1.25)
+        ws.write(2, 3, False)
+        ws.write(2, 4, dt.datetime(2025, 1, 2, 8, 15), date_style)
+        ws.write(2, 5, dt.time(0, 5, 10), time_style)
+        ws.write(2, 7, "ok")
+        path = tmp_path / "all_types.xls"
+        wb.save(str(path))
+
+        native_df = self.handler.parse(path, "Types", ParseOptions(header_rows=1))
+
+        def fail_calamine(*_args, **_kwargs):
+            raise ValueError("simulated calamine open failure")
+
+        with monkeypatch.context() as mp, warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            mp.setattr(pd, "ExcelFile", fail_calamine)
+            xlrd_df = self.handler.parse(path, "Types", ParseOptions(header_rows=1))
+            names = self.handler.get_sheet_names(path)
+            valid, err = self.handler.validate(path)
+
+        future_warnings = [w for w in caught if issubclass(w.category, FutureWarning)]
+        assert future_warnings == []
+        assert names == ["Types"]
+        assert valid is True and err is None
+        pd.testing.assert_frame_equal(native_df, xlrd_df, check_exact=True)
+
+        # Empty stream with forced xlrd fallback raises FormatError (not TypeError)
+        with monkeypatch.context() as mp, pytest.raises(FormatError):
+            mp.setattr(pd, "ExcelFile", fail_calamine)
+            self.handler.parse(io.BytesIO(b""), None, ParseOptions())

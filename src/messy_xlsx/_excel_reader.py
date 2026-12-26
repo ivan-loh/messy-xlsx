@@ -24,7 +24,7 @@ from openpyxl.xml.constants import (
     XLSX,
 )
 
-from messy_xlsx._ooxml import _MAX_REPAIR_BYTES, WorkbookXMLRepair
+from messy_xlsx._ooxml import _MAX_REPAIR_BYTES, WorkbookXMLRepair, read_bounded_part
 from messy_xlsx._source import BackendSource
 
 _PART_TYPES = {
@@ -33,9 +33,8 @@ _PART_TYPES = {
 
 
 def _part(archive: ZipFile, name: str) -> Element:
-    if archive.getinfo(name).file_size > _MAX_REPAIR_BYTES:
-        raise ValueError("Package metadata exceeds the repair limit")
-    root: Element = ElementTree.fromstring(archive.read(name), forbid_dtd=True)
+    data = read_bounded_part(archive, name, max_bytes=_MAX_REPAIR_BYTES)
+    root: Element = ElementTree.fromstring(data, forbid_dtd=True)
     return root
 
 
@@ -127,6 +126,13 @@ class WorkbookReader(ExcelReader):
         except SyntaxError:
             self.archive = WorkbookXMLRepair(self.archive)
             super().read_workbook()
+
+    def read_chartsheet(self, sheet: Any, rel: Any) -> None:
+        """Guard against openpyxl's read_only chartsheet bug when rels is an empty list."""
+        try:
+            super().read_chartsheet(sheet, rel)
+        except AttributeError:
+            return
 
 
 def load_workbook(

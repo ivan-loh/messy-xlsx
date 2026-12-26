@@ -21,6 +21,7 @@ from python_calamine import CalamineError, CalamineSheet
 from python_calamine import load_workbook as load_calamine_workbook
 
 from messy_xlsx._excel_reader import load_workbook
+from messy_xlsx._ooxml import _MAX_GRID_CELLS
 from messy_xlsx._source import SourceHandle
 from messy_xlsx._window import native_table_mode, read_window
 from messy_xlsx._worksheet import (
@@ -47,6 +48,16 @@ logger = logging.getLogger(__name__)
 _BATCH_CELLS = 128 * 1024
 _MIN_BATCH_ROWS = 512
 _LAST_DATE_SERIAL = (datetime.max - WINDOWS_EPOCH).days
+
+
+def _check_grid_limit(rows: int, cols: int) -> None:
+    """Reject rectangular grid materializations above the safety cap."""
+    if rows > 0 and cols > 0 and rows * cols > _MAX_GRID_CELLS:
+        raise FormatError(
+            f"Worksheet grid ({rows}x{cols}) exceeds safety limit ({_MAX_GRID_CELLS} cells)",
+            detected_format="xlsx",
+        )
+
 
 # ============================================================================
 # Core
@@ -131,6 +142,7 @@ class XLSXHandler(FormatHandler):
         if left <= ws.start[1] or right > ws.end[1] + 1 or bottom > ws.end[0] + 1:
             return None
         start, end = left - 1 - ws.start[1], right - ws.start[1]
+        _check_grid_limit(bottom - top + 1, right - left + 1)
         full_width = start == 0 and end == ws.width
         if pending.records is None and full_width and bottom == ws.end[0] + 1:
             # A single tall table can use the same bounded batches as a sheet.
@@ -183,11 +195,14 @@ class XLSXHandler(FormatHandler):
                 for (r1, c1), (r2, c2) in ws.merged_cell_ranges or []
                 if r1 < limit
             ]
+            if ws.end is not None:
+                _check_grid_limit(min(ws.end[0] + 1, limit), ws.end[1] + 1)
             if not merged and not (hidden and any(hidden)) and ws.start == (0, 0):
                 batch_rows = max(_MIN_BATCH_ROWS, _BATCH_CELLS // ws.width)
                 end = min(ws.height, limit) - options.skip_footer
                 start = options.skip_rows + options.header_rows
                 if end - start > 2 * batch_rows:
+                    _check_grid_limit(end - start, ws.width)
                     return self._batched_frame(ws, options, batch_rows, start, end)
             rows = self._native_rows(ws, limit)
 
@@ -273,6 +288,7 @@ class XLSXHandler(FormatHandler):
         start, end = ws.start, ws.end
         if start is None or end is None:
             return []
+        _check_grid_limit(min(end[0] + 1, limit), end[1] + 1)
         leading_rows, leading_cols = start
         if end[0] >= limit:
             # The iterator includes leading rows, but omits leading columns.
@@ -359,7 +375,9 @@ class XLSXHandler(FormatHandler):
 
     def _resolve_worksheet(self, wb: Any, sheet: str | None, file_desc: str) -> Any:
         if not sheet:
-            return wb.active
+            if not wb.worksheets:
+                raise FormatError("Workbook contains no worksheets", file_path=file_desc)
+            return wb.worksheets[0]
         if sheet not in wb.sheetnames:
             raise FormatError(
                 f"Sheet '{sheet}' not found", file_path=file_desc, detected_format="xlsx"
@@ -418,12 +436,24 @@ class XLSXHandler(FormatHandler):
             raise FormatError(f"Invalid cell range: {cell_range}", detected_format="xlsx") from exc
 
     @staticmethod
+    def _pad_rows(rows: list[list[Any]], height: int, width: int) -> list[list[Any]]:
+        _check_grid_limit(height, width)
+        while len(rows) < height:
+            rows.append([])
+        for row in rows:
+            if len(row) < width:
+                row.extend([None] * (width - len(row)))
+        return rows
+
+    @staticmethod
     def _read_rows(
         parser: Any, left: int, top: int, right: int | None, bottom: int | None
     ) -> list[list[Any]]:
         """Keep a requested window bounded even when distant cells have styling."""
         rows: list[list[Any]] = []
         width = right - left + 1 if right else 0
+        if right and bottom:
+            _check_grid_limit(bottom - top + 1, width)
         limit = right or MAX_COLUMN
         for idx, cells in parser.parse():
             if not cells or idx < top or idx > (bottom or MAX_ROW):
@@ -436,19 +466,15 @@ class XLSXHandler(FormatHandler):
             if not row_values:
                 continue
             width = max(width, max(col for col, _value in row_values) + 1)
+            _check_grid_limit(max(len(rows), idx - top + 1), width)
             while len(rows) <= idx - top:
                 rows.append([])
             row: list[Any] = [None] * width
             for col, value in row_values:
                 row[col] = value
             rows[idx - top] = row
-        if bottom:
-            while len(rows) <= bottom - top:
-                rows.append([])
-        for row in rows:
-            if len(row) < width:
-                row.extend([None] * (width - len(row)))
-        return rows
+        height = max(len(rows), bottom - top + 1) if bottom else len(rows)
+        return XLSXHandler._pad_rows(rows, height, width)
 
     def _clip_merges(
         self,
@@ -491,7 +517,8 @@ class XLSXHandler(FormatHandler):
     @staticmethod
     def _extend_rows(rows: list[list[Any]], ranges: list[tuple[int, int, int, int]]) -> None:
         width = max(len(rows[0]) if rows else 0, max(r[3] for r in ranges))
-        height = max(r[2] for r in ranges)
+        height = max(len(rows), max(r[2] for r in ranges))
+        _check_grid_limit(height, width)
         if rows and len(rows[0]) < width:
             for row in rows:
                 row.extend([None] * (width - len(row)))
@@ -505,9 +532,9 @@ class XLSXHandler(FormatHandler):
         strategy: str,
     ) -> None:
         """Fill the row buffers directly, without creating extra worksheet cells."""
-        self._extend_rows(rows, ranges)
         if strategy == "skip":
             return
+        self._extend_rows(rows, ranges)
         for r1, c1, r2, c2 in ranges:
             anchor = rows[r1 - 1][c1 - 1]
             fill = anchor if strategy == "fill" else None
