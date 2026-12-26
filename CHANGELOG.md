@@ -7,6 +7,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-26
+
+### Security
+
+- Reject XML document type declarations (`DOCTYPE` / entity declarations) across
+  all OOXML streaming and recovery parsers (`defusedxml` and Expat handlers).
+- Enforce counting-stream decompressed byte caps (`8 MiB` for metadata parts)
+  against spoofed ZIP headers, linear-time malformed XML tag repair (preventing
+  regex backtracking DoS), and a `25,000,000`-cell grid materialization cap
+  checked before Calamine or openpyxl sheet loading.
+- Block external workbook link loading in optional formula evaluation
+  (`keep_links=False`) and bind unresolved external references to `#REF!`.
+
+### Changed
+
+- Read legacy `.xls` fallback workbooks directly via `xlrd.open_workbook()`
+  instead of deprecated `pandas.ExcelFile(..., engine="xlrd")`, eliminating
+  pandas 4 deprecation warnings while preserving cell-type parity.
+- Widen public PEP 561 type annotations (`SourceInput`, `PathInput`, and
+  `MessyWorkbook.to_dataframes()` overloads) so strict downstream `mypy`
+  consumers can pass `Path`, `os.PathLike`, and `BytesIO` without casts.
+- Tighten packaging metadata (`license-files = ["LICENSE"]`, `mkdocs>=1.6,<2`)
+  and remove obsolete `xlcalculator` references.
+
+### Fixed
+
+- **Numeric and locale normalization:** Stop corrupting 3+-decimal floats and
+  dotted/multi-group tokens (such as IP addresses, semver strings, and dotted
+  dates), strip currency/accounting wrappers before locale voting, and preserve
+  `Decimal` values safely.
+- **Date normalization and inference:** Respect snake_case and camelCase date
+  tokens (fixing named date/datetime columns while protecting non-date columns
+  such as `days_outstanding`, `birth_year`, and `lead_time`), guard partial
+  month-year and time-only strings against fabricating year `0001` or today's
+  date, and raise the unhinted Excel serial date floor to `18264` while keeping
+  `1` when explicit `DATE`/`TIMESTAMP` hints are supplied.
+- **Pandas 3 `pd.NA`, `ArrowDtype`, and PyArrow coercion:** Make `drop_regex`
+  and `drop_conditions` NA-safe without integer-to-float upcasting, handle mixed
+  `datetime`/`date`, tz-aware/naive, out-of-range integers, `uint64`, high-scale
+  `Decimal`, `complex`, `Categorical`, `SparseDtype`, and `ArrowDtype` columns
+  without crashing or silently losing values.
+- **Format detection, structure, and lifecycle:** Detect CFB-encrypted Excel
+  uploads reliably, guard HTML/XML-as-XLS streams and UTF-16 BOM delimited
+  files, fix omitted `<row r>` attributes, empty-string `StructureAnalyzer`
+  inputs, Strict OOXML / chartsheet handling, `MultiSheetOptions(sheets=[])`,
+  source-scoped `share_workbook()`, post-close `MessyWorkbook` guards, and
+  `UnsupportedFunctionError` pickling.
+- **Optional `[formulas]` engine:** Restore real `formulas>=1.3.4` evaluation
+  for both file paths and `BytesIO` streams, unwrap `XlError`/empty/`Ranges`
+  results cleanly, isolate per-cell compilation errors, handle `ArrayFormula` /
+  `DataTableFormula` cells, and delegate circular-reference detection properly.
+
 ## [0.13.0] - 2026-12-16
 
 ### Added

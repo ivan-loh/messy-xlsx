@@ -70,8 +70,8 @@
 - **Decisions & surprises:**
   - `2026-12-26`: Owner confirmed `docs/PRD.md` scope/non-goals, GitHub PVR-only `SECURITY.md`, ADR 0001 (smart bounding + 25M-cell cap), ADR 0002 (fix `formulas>=1.3` & drop `xlcalculator`), and preserving 100% public API compatibility while fixing confirmed data-corruption bugs and reconciling `test_release_parity.py`.
   - `2026-12-26`: 8 specialist subagents audited all 7 slices against live code & real `formulas==1.3.4`/`pandas 3.1.2`/`xlrd 2.0.2`; every gap/trap integrated before coding (Calamine Rust OOM pre-check, `_worksheet.py` `forbid_dtd=True`, `type_inference.py`, `ArrowDtype`, Strict OOXML/chartsheets, `_raw_csv` banner, `formulas` `XlError`/`sh.EMPTY`/`ArrayFormula`/external-link `#REF!` binding, `PathInput` vs `SourceInput`, `publish.yml` `ast.Assign`, `no_site_packages` wheel mypy).
-  - `2026-12-26`: All 7 slices plus a 5-subagent adversarial post-commit verification pass completed and verified (`ruff`, strict `mypy`, `bandit`, `pip-audit`, `mkdocs build --strict`, `check-harness.sh --strict`, full pytest + branch coverage, wheel/sdist/core-only/PEP 561 mypy, and independent `v0.13.0` release parity). ADR 0001 and ADR 0002 flipped to `Accepted` with owner approval; commits remain local on `main` awaiting push/release.
-- **Next handoff:** Ready for `git push` / `v0.14.0` release when the owner decides.
+  - `2026-12-26`: All 7 slices plus a 5-subagent adversarial post-commit verification pass completed and verified (`ruff`, strict `mypy`, `bandit`, `pip-audit`, `mkdocs build --strict`, `check-harness.sh --strict`, full pytest + branch coverage, wheel/sdist/core-only/PEP 561 mypy, and independent `v0.13.0` release parity). ADR 0001 and ADR 0002 flipped to `Accepted` with owner approval; pushed to `main` and released as `v0.13.1`.
+- **Next handoff:** Released as `v0.13.1` on `2026-12-26`.
 
 ## 6. Gate 2 — Ship & Compound
 
