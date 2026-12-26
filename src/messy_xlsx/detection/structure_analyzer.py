@@ -18,13 +18,16 @@ from zipfile import BadZipFile, ZipFile
 import openpyxl
 from openpyxl.cell.read_only import ReadOnlyCell
 from openpyxl.styles.stylesheet import apply_stylesheet
-from openpyxl.utils import column_index_from_string, coordinate_to_tuple, range_boundaries
+from openpyxl.utils import coordinate_to_tuple, range_boundaries
 from openpyxl.xml.constants import MAX_COLUMN
 from python_calamine import CalamineError
 
 from messy_xlsx._excel_reader import load_workbook
 from messy_xlsx._ooxml import (
     _MAX_GRID_CELLS,
+    _STRICT_SHEET_NS,
+    SafeZipArchive,
+    _parse_row_index,
     _sheet_tags,
     has_pivot_table,
     read_xml_part,
@@ -53,9 +56,6 @@ from messy_xlsx.models import StructureInfo, TableInfo
 
 MAX_ANALYSIS_ROWS = 10_000
 MAX_SAMPLE_ROWS = 1_000
-
-_ROW_INDEX = re.compile(rb""" r=["']([0-9]{1,7})["']""")
-_WIDE_COL_PREFIX = re.compile(rb""" r=["']([A-Za-z]{2,3})[0-9]""")
 
 
 # ============================================================================
@@ -303,36 +303,77 @@ class StructureAnalyzer:
     def _inspect_xml(
         self, archive: ZipFile, target: str, pending: _SheetRead | None = None
     ) -> tuple[bool, int | None]:
-        """Check sparse bounds and locate the last block with possible visibility flags.
+        """Check sparse bounds via Expat and locate the last block with possible visibility flags.
 
         The second result is zero for no flags or None for an unknown bound.
         """
         size = min(archive.getinfo(target).file_size, _MAX_GRID_CELLS)
         dimension_tags = _sheet_tags("dimension")
         data_tags = _sheet_tags("sheetData")
+        row_tags = _sheet_tags("row")
+        cell_tags = _sheet_tags("c")
+        strict_data_tag = f"{_STRICT_SHEET_NS}}}sheetData"
 
         def scan(xml: IO[bytes]) -> tuple[bool, int | None]:
             sparse = False
+            saw_dimension = False
             declared_area = 0
+            cur_row = cur_col = 0
+            row_has_r = False
+            min_row = min_col = max_row = max_col = 0
             validator = safe_expat_parser()
 
-            def dimension(tag: str, attrs: dict[str, str]) -> None:
-                # Calamine allocates a dense rectangle. A larger area than
-                # XML byte count warrants a sparse scan, as do small sheets
-                # whose dimensions are omitted entirely.
-                nonlocal sparse, declared_area
+            def on_start(tag: str, attrs: dict[str, str]) -> None:
+                nonlocal sparse, saw_dimension, declared_area
+                nonlocal cur_row, cur_col, row_has_r, min_row, min_col, max_row, max_col
                 if tag in dimension_tags:
-                    left, top, right, bottom = range_boundaries(attrs.get("ref"))
+                    saw_dimension = True
+                    ref = attrs.get("ref")
+                    if not ref:
+                        sparse = True
+                        return
+                    try:
+                        left, top, right, bottom = range_boundaries(ref)
+                    except ValueError:
+                        sparse = True
+                        return
+                    if left is None or top is None or right is None or bottom is None:
+                        sparse = True
+                        return
                     declared_area = (right - left + 1) * (bottom - top + 1)
-                    sparse = declared_area > size
+                    if declared_area > size:
+                        sparse = True
                 elif tag in data_tags:
-                    sparse = size <= 65536
-                else:
-                    return
-                validator.StartElementHandler = None
+                    # Keep Strict OOXML sheets without <dimension> on Calamine when
+                    # physical coordinates stay within bounds (openpyxl cannot read Strict).
+                    if not saw_dimension and size <= 65536 and tag != strict_data_tag:
+                        sparse = True
+                elif tag in row_tags:
+                    row_has_r = "r" in attrs
+                    cur_row = _parse_row_index(attrs["r"]) if row_has_r else cur_row + 1
+                    cur_col = 0
+                    if cur_row > max_row:
+                        max_row = cur_row
+                elif tag in cell_tags:
+                    ref = attrs.get("r")
+                    if ref:
+                        cell_row, cell_col = coordinate_to_tuple(ref.upper())
+                        if not row_has_r:
+                            cur_row = cell_row
+                            row_has_r = True
+                        cur_col = cell_col
+                    else:
+                        cur_col += 1
+                        cell_row, cell_col = cur_row, cur_col
+                    if cell_row > 0 and cell_col > 0:
+                        min_row = cell_row if not min_row else min(min_row, cell_row)
+                        min_col = cell_col if not min_col else min(min_col, cell_col)
+                        max_row = max(max_row, cell_row)
+                        max_col = max(max_col, cell_col)
+                        if (max_row - min_row + 1) * (max_col - min_col + 1) > size:
+                            sparse = True
 
-            validator.StartElementHandler = dimension
-            height, width = 0, 26
+            validator.StartElementHandler = on_start
             position = hidden_end = 0
             carry = b""
             while block := xml.read(32768):
@@ -341,8 +382,6 @@ class StructureAnalyzer:
                 position += len(block)
                 chunk = carry + block
                 carry = chunk[-32:]
-                # XML ranges preserve literal escape sequences and reject bad
-                # boolean or ISO-date encodings that the native reader accepts.
                 if (
                     pending
                     and pending.tables
@@ -355,25 +394,23 @@ class StructureAnalyzer:
                     pending.native_tables = False
                 if b"hidden" in chunk:
                     hidden_end = position
-                # Hidden sheets receive a complete Expat pass in _read_layout.
-                if not hidden_end or validator.StartElementHandler is not None:
-                    validator.Parse(block, False)
-                    if sparse:
-                        return True, None
-                # Check the last physical row and exact widest column even when
-                # the declared range is too small.
-                height = max(height, max(map(int, _ROW_INDEX.findall(chunk)), default=0))
-                for col_letters in set(_WIDE_COL_PREFIX.findall(chunk)):
-                    col_idx = column_index_from_string(col_letters.decode("ascii").upper())
-                    if col_idx > width:
-                        width = min(col_idx, MAX_COLUMN)
-                if height * width > size:
+                validator.Parse(block, False)
+                if sparse:
                     return True, None
-            if not hidden_end:
-                validator.Parse(b"", True)
+            validator.Parse(b"", True)
             actual_size = min(position, _MAX_GRID_CELLS)
-            if height == 0 or declared_area > actual_size or height * width > actual_size:
+            physical_area = (
+                (max_row - min_row + 1) * (max_col - min_col + 1) if min_row and min_col else 0
+            )
+            if (
+                max_row == 0
+                or declared_area > actual_size
+                or physical_area > actual_size
+                or physical_area > _MAX_GRID_CELLS
+            ):
                 return True, None
+            if pending is not None:
+                pending.native_safe = True
             return False, hidden_end
 
         return read_xml_part(archive, target, scan)
@@ -546,7 +583,7 @@ class StructureAnalyzer:
         sample.hidden_cols = sorted(hidden_cols)
         if styles:
             workbook = openpyxl.Workbook(write_only=True)
-            apply_stylesheet(archive, workbook)
+            apply_stylesheet(SafeZipArchive(archive), workbook)
             ws = workbook.create_sheet()
             for (row, col), index in styles.items():
                 cell = ReadOnlyCell(ws, row, col, value=None, style_id=index)

@@ -24,7 +24,14 @@ from openpyxl.xml.constants import (
     XLSX,
 )
 
-from messy_xlsx._ooxml import _MAX_REPAIR_BYTES, WorkbookXMLRepair, read_bounded_part
+from messy_xlsx._ooxml import (
+    _MAX_REPAIR_BYTES,
+    SafeZipArchive,
+    WorkbookXMLRepair,
+    read_bounded_part,
+    validate_worksheet_merges,
+    worksheet_paths,
+)
 from messy_xlsx._source import BackendSource
 
 _PART_TYPES = {
@@ -114,6 +121,10 @@ class WorkbookReader(ExcelReader):
     # ExcelReader uses a ZipFile or its read-through metadata repair view.
     archive: Any
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.archive = SafeZipArchive(self.archive)
+
     def read_manifest(self) -> None:
         try:
             super().read_manifest()
@@ -126,6 +137,18 @@ class WorkbookReader(ExcelReader):
         except SyntaxError:
             self.archive = WorkbookXMLRepair(self.archive)
             super().read_workbook()
+
+    def read_worksheets(self) -> None:
+        if not self.read_only:
+            raw_archive = getattr(self.archive, "_archive", self.archive)
+            try:
+                targets = worksheet_paths(raw_archive)
+            except Exception:
+                targets = {}
+            for target in targets.values():
+                if target in raw_archive.NameToInfo:
+                    validate_worksheet_merges(raw_archive, target)
+        super().read_worksheets()
 
     def read_chartsheet(self, sheet: Any, rel: Any) -> None:
         """Guard against openpyxl's read_only chartsheet bug when rels is an empty list."""

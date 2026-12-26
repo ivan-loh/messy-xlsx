@@ -59,6 +59,7 @@ def _iter_single_column_records(text: str) -> Iterator[list[str]]:
     """Split RFC-4180 single-column records only on unquoted line breaks, preserving NULs."""
     buf: list[str] = []
     in_quotes = False
+    quoted = False
     i = 0
     n = len(text)
     while i < n:
@@ -74,20 +75,22 @@ def _iter_single_column_records(text: str) -> Iterator[list[str]]:
                 buf.append(ch)
             i += 1
             continue
-        if ch == '"' and not buf:
+        if ch == '"' and not buf and not quoted:
             in_quotes = True
+            quoted = True
             i += 1
         elif ch in ("\r", "\n"):
             if ch == "\r" and i + 1 < n and text[i + 1] == "\n":
                 i += 2
             else:
                 i += 1
-            yield ["".join(buf)] if buf else []
+            yield ["".join(buf)] if (buf or quoted) else []
             buf.clear()
+            quoted = False
         else:
             buf.append(ch)
             i += 1
-    if buf:
+    if buf or quoted:
         yield ["".join(buf)]
 
 
@@ -99,7 +102,7 @@ def _single_column_as_comma_csv(text: str) -> io.StringIO:
             out.write("\n")
             continue
         val = row[0]
-        if any(c in val for c in (",", '"', "\r", "\n")):
+        if val == "" or any(c in val for c in (",", '"', "\r", "\n")):
             out.write('"' + val.replace('"', '""') + '"\n')
         else:
             out.write(val + "\n")

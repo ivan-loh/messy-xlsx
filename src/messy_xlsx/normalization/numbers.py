@@ -13,7 +13,9 @@ import pyarrow as pa
 
 from messy_xlsx.normalization._columns import identifier_column
 from messy_xlsx.normalization._sample import (
+    coerce_string_view,
     is_text_like_dtype,
+    non_null_sample,
     non_null_text,
     safe_is_object_dtype,
     transform_strings,
@@ -29,9 +31,13 @@ CURRENCY_SYMBOLS = ["$", "€", "£", "¥", "₹", "CHF", "kr", "zł"]
 
 # Pre-compile patterns
 _currency_pattern = "|".join(re.escape(s) for s in CURRENCY_SYMBOLS)
-_CURRENCY_RE = re.compile(_currency_pattern)
-_amount = rf"(?:{_currency_pattern})?[\d,.\s]+(?:{_currency_pattern})?"
-NUMBER_PATTERN = re.compile(rf"^(?:[+-]?{_amount}|\({_amount}\))$")
+_CURRENCY_LEAD_RE = re.compile(rf"^([+-]?)\s*(?:{_currency_pattern})\s*")
+_CURRENCY_TRAIL_RE = re.compile(rf"\s*(?:{_currency_pattern})$")
+_SPACE_RE = re.compile(r"[\s\u00a0\u202f\u2007]+")
+_amount = rf"(?:{_currency_pattern})?\s*[+-]?\s*[\d,.\s]+\s*(?:{_currency_pattern})?"
+NUMBER_PATTERN = re.compile(
+    rf"^(?:[+-]?\s*(?:{_currency_pattern})?\s*\({_amount}\)|[+-]?\s*{_amount}|\({_amount}\))$"
+)
 
 # Unambiguous decimal patterns (keep single-sep [1-9]\d{0,2}[.,]\d{3} ambiguous).
 COMMA_DECIMAL_PATTERN = re.compile(
@@ -46,46 +52,53 @@ COMMA_THOUSANDS_PATTERN = re.compile(r"^[+-]?[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+|,\d
 NUMERIC_CHARS_PATTERN = re.compile(r"^[+-]?[\d.,]+$")
 _PADDED_INTEGER = f"[ {_OTHER_WS}]*0[0-9]+[ {_OTHER_WS}]*"
 
-_VALID_DOT_MULTI_GROUP = re.compile(r"^[+-]?[1-9]\d{0,2}(?:\.\d{3}){2,}(?:,\d+)?$")
-_VALID_COMMA_MULTI_GROUP = re.compile(r"^[+-]?[1-9]\d{0,2}(?:,\d{3}){2,}(?:\.\d+)?$")
-_LEADING_ZERO_DOT_THOUSANDS = re.compile(r"^[+-]?0+\.")
-_LEADING_ZERO_COMMA_THOUSANDS = re.compile(r"^[+-]?0+,")
-_OVERLONG_DOT_GROUP = re.compile(r"^[+-]?\d+\.\d{4,}(?:,\d+)?$")
-_OVERLONG_COMMA_GROUP = re.compile(r"^[+-]?\d+,\d{4,}(?:\.\d+)?$")
+_VALID_DOT_GROUPED = re.compile(r"^[+-]?[1-9]\d{0,2}(?:\.\d{3})+(?:,\d+)?$")
+_VALID_COMMA_GROUPED = re.compile(r"^[+-]?[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?$")
+_BAD_EXPLICIT_DOT = re.compile(r"^[+-]?(?:0\d*\.|\.|\d{4,}\.|\d+\.\d{4,}(?:,\d+)?$)")
+_BAD_EXPLICIT_COMMA = re.compile(r"^[+-]?(?:0\d*,|,|\d{4,},|\d+,\d{4,}(?:\.\d+)?$)")
 
 
 def _clean_locale_token(val: str) -> str | None:
-    """Strip outer accounting parentheses, currency symbols, and spaces for locale voting."""
+    """Strip outer accounting parens, boundary currency symbols, and Unicode spaces."""
     s = val.strip()
     if not s:
         return None
+    s = _CURRENCY_LEAD_RE.sub(r"\1", s)
+    s = _CURRENCY_TRAIL_RE.sub("", s).strip()
     if len(s) >= 2 and s[0] == "(" and s[-1] == ")":
         s = s[1:-1].strip()
-    s = _CURRENCY_RE.sub("", s).replace(" ", "").strip()
+        s = _CURRENCY_LEAD_RE.sub(r"\1", s)
+        s = _CURRENCY_TRAIL_RE.sub("", s).strip()
+    s = _SPACE_RE.sub("", s)
     if not s or not NUMERIC_CHARS_PATTERN.match(s):
         return None
     return s
 
 
-def _has_invalid_thousands_grouping(text: pd.Series, thousands: str) -> bool:
-    """Reject IPs, semver, dotted dates, leading-zero fractions, and 4+ digit tails."""
-    if thousands == ".":
-        multi = text.str.count(r"\.") >= 2
-        if multi.any() and not text[multi].str.fullmatch(_VALID_DOT_MULTI_GROUP, na=True).all():
-            return True
-        if text.str.contains(_LEADING_ZERO_DOT_THOUSANDS, na=False).any():
-            return True
-        if text.str.fullmatch(_OVERLONG_DOT_GROUP, na=False).any():
-            return True
-    elif thousands == ",":
-        multi = text.str.count(",") >= 2
-        if multi.any() and not text[multi].str.fullmatch(_VALID_COMMA_MULTI_GROUP, na=True).all():
-            return True
-        if text.str.contains(_LEADING_ZERO_COMMA_THOUSANDS, na=False).any():
-            return True
-        if text.str.fullmatch(_OVERLONG_COMMA_GROUP, na=False).any():
-            return True
-    return False
+def _has_invalid_thousands_grouping(
+    text: pd.Series, thousands: str, *, strict: bool = True
+) -> bool:
+    """Validate tokens containing the thousands separator to block 10x-1000x corruption."""
+    if thousands not in (".", ","):
+        return False
+    sep_pat = r"\." if thousands == "." else ","
+    other_pat = "," if thousands == "." else r"\."
+    valid_re = _VALID_DOT_GROUPED if thousands == "." else _VALID_COMMA_GROUPED
+    bad_explicit_re = _BAD_EXPLICIT_DOT if thousands == "." else _BAD_EXPLICIT_COMMA
+
+    has_sep = text.str.contains(sep_pat, na=False)
+    if not has_sep.any():
+        return False
+    subset = text[has_sep]
+    if strict:
+        return not bool(subset.str.fullmatch(valid_re, na=True).all())
+    # Explicit locale overrides allow short single-sep tokens like "2.35" (contract),
+    # but still reject multi-group, paired-decimal mismatches, leading-zero/bare seps,
+    # 4+ digit prefixes ("2024.01", "1234.567"), and 4+ digit tails ("1.2345").
+    must_match_full = (subset.str.count(sep_pat) >= 2) | subset.str.contains(other_pat, na=False)
+    if must_match_full.any() and not subset[must_match_full].str.fullmatch(valid_re, na=True).all():
+        return True
+    return bool(subset.str.contains(bad_explicit_re, na=False).any())
 
 
 # ============================================================================
@@ -130,7 +143,9 @@ class NumberNormalizer:
 
         for idx in self._string_positions(df):
             col = df.columns[idx]
-            series = df.iloc[:, idx]
+            series = coerce_string_view(df.iloc[:, idx])
+            if series is not df.iloc[:, idx]:
+                df.isetitem(idx, series)
             if col in semantic_hints:
                 hint = semantic_hints[col].upper()
                 if any(t in hint for t in ["VARCHAR", "TEXT", "STRING", "CHAR"]):
@@ -171,8 +186,8 @@ class NumberNormalizer:
         for idx in self._string_positions(df):
             weight = int(weights[idx]) if weights is not None else 1
             series = df.iloc[:, idx]
-            if series.dtype == object:
-                sample = [v for v in series.dropna().iloc[:50] if isinstance(v, str)]
+            if safe_is_object_dtype(series.dtype):
+                sample = [v for v in non_null_sample(series, 50) if isinstance(v, str)]
             else:
                 sample = non_null_text(series, 50)
             for raw in sample:
@@ -216,8 +231,9 @@ class NumberNormalizer:
 
         Converts in single pass - if any value fails, returns original series.
         """
+        series = coerce_string_view(series)
         # Preserve values that are already numeric (int/float/Decimal) in object columns.
-        if series.dtype == object:
+        if safe_is_object_dtype(series.dtype):
             already_numeric = series.map(
                 lambda x: (
                     isinstance(x, (int, float, Decimal, np.integer, np.floating))
@@ -232,10 +248,16 @@ class NumberNormalizer:
                     )
                     if not pd.api.types.is_numeric_dtype(str_part):
                         return series
-                    result = pd.to_numeric(series.where(already_numeric), errors="coerce")
+                    try:
+                        result = pd.to_numeric(series.where(already_numeric), errors="coerce")
+                    except OverflowError:
+                        return series
                     result[str_mask] = str_part
                     return result
-                return pd.to_numeric(series, errors="coerce")
+                try:
+                    return pd.to_numeric(series, errors="coerce")
+                except OverflowError:
+                    return series
 
         return transform_strings(
             series, lambda s: self._normalize_string_series(s, locale, preserve_padding)
@@ -245,15 +267,20 @@ class NumberNormalizer:
         self, series: pd.Series, locale: tuple[str, str | None], preserve_padding: bool = False
     ) -> pd.Series:
         """Normalize a series of string values to numeric."""
+        series = coerce_string_view(series)
         text = series.astype(str)
         special = r"[^0-9+-]|^0[0-9]" if preserve_padding else r"[^0-9+-]"
         if text.str.contains(special, na=False).any():
             if preserve_padding and text.str.fullmatch(_PADDED_INTEGER, na=False).any():
                 return series
             if text.str.contains(r"[^0-9+.,-]", na=False).any():
-                text = text.str.replace(_currency_pattern, "", regex=True).str.strip()
-                text = text.str.replace(" ", "", regex=False)
+                text = text.str.strip()
+                text = text.str.replace(_CURRENCY_LEAD_RE, r"\1", regex=True)
+                text = text.str.replace(_CURRENCY_TRAIL_RE, "", regex=True).str.strip()
                 text = text.str.replace(r"^\(([^)]+)\)$", r"-\1", regex=True)
+                text = text.str.replace(_CURRENCY_LEAD_RE, r"\1", regex=True)
+                text = text.str.replace(_CURRENCY_TRAIL_RE, "", regex=True)
+                text = text.str.replace(_SPACE_RE, "", regex=True)
             normalized = self._normalize_separators(text, locale)
             if normalized is None:
                 return series
@@ -271,7 +298,10 @@ class NumberNormalizer:
             else:
                 return pd.Series(integers, index=series.index, name=series.name, copy=True)
 
-        result = pd.to_numeric(text, errors="coerce")
+        try:
+            result = pd.to_numeric(text, errors="coerce")
+        except OverflowError:
+            return series
         if (result.isna() & series.notna()).any():
             return series
 
@@ -309,7 +339,9 @@ class NumberNormalizer:
                 decimal, thousands = ".", ","
         if thousands == "." and text.str.fullmatch(DOTTED_DATE.pattern, na=False).any():
             return None
-        if thousands and _has_invalid_thousands_grouping(text, thousands):
+        if thousands and _has_invalid_thousands_grouping(
+            text, thousands, strict=self._infer_column_locale
+        ):
             return None
         if thousands:
             text = text.str.replace(thousands, "", regex=False)

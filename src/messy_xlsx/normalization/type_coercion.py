@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 
-from messy_xlsx.normalization._sample import safe_is_object_dtype
+from messy_xlsx.normalization._sample import coerce_string_view, safe_is_object_dtype
 
 _MIN_INT64 = -(2**63)
 _MAX_INT64 = 2**63 - 1
@@ -68,7 +68,12 @@ def _needs_object_stringify(series: pd.Series, kind: str) -> bool:
         has_naive = any(isinstance(v, datetime) and v.tzinfo is None for v in values)
         return has_tz and has_naive
     if kind == "integer":
-        return any(isinstance(v, int) and (v > _MAX_INT64 or v < _MIN_INT64) for v in values)
+        return any(
+            isinstance(v, (int, np.integer))
+            and not isinstance(v, bool)
+            and (int(v) > _MAX_INT64 or int(v) < _MIN_INT64)
+            for v in values
+        )
     return _needs_decimal_stringify(values)
 
 
@@ -107,13 +112,14 @@ class TypeCoercionNormalizer:
             dense = series.sparse.to_dense()
             return self._coerce_column(dense, dense.dtype)
         if isinstance(dtype, pd.CategoricalDtype):
-            if pd.api.types.infer_dtype(dtype.categories, skipna=True) in _MIXED_KINDS:
+            cats = pd.Series(dtype.categories)
+            if self._coerce_column(cats, cats.dtype) is not cats:
                 return _stringify_series(series.astype(object))
             return series
         if pd.api.types.is_complex_dtype(dtype):
             return _stringify_series(series)
         if (dtype == np.uint64 or str(dtype) == "UInt64") and (
-            (series > _MAX_INT64).fillna(False).any()
+            (series > np.uint64(_MAX_INT64)).fillna(False).any()
         ):
             return _stringify_series(series)
         if safe_is_object_dtype(dtype):
@@ -123,10 +129,16 @@ class TypeCoercionNormalizer:
     @staticmethod
     def _coerce_arrow_column(series: pd.Series, dtype: pd.ArrowDtype) -> pd.Series:
         pa_type = dtype.pyarrow_dtype
+        if pa.types.is_string_view(pa_type):
+            return coerce_string_view(series)
         if pa.types.is_nested(pa_type):
             return _stringify_series(series)
-        if pa.types.is_uint64(pa_type) and (series > _MAX_INT64).fillna(False).any():
+        if pa.types.is_uint64(pa_type) and (series > np.uint64(_MAX_INT64)).fillna(False).any():
             return _stringify_series(series)
+        if pa.types.is_dictionary(pa_type) and pa.types.is_uint64(pa_type.value_type):
+            vals = series.astype(pd.ArrowDtype(pa.uint64()))
+            if (vals > np.uint64(_MAX_INT64)).fillna(False).any():
+                return _stringify_series(vals)
         return series
 
     def _coerce_object_column(self, series: pd.Series) -> pd.Series:

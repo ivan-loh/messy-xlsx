@@ -49,34 +49,53 @@ def _convert_xlrd_cell(cell_type: int, value: Any, datemode: int, xlrd_mod: Any)
     return value
 
 
-def _unique_xls_headers(raw_header: list[Any]) -> list[str]:
-    """Match pandas.read_excel header naming for empty and duplicate labels."""
-    counts: dict[str, int] = {}
-    used: set[str] = set()
-    names: list[str] = []
+def _unique_xls_headers(raw_header: list[Any]) -> list[Any]:
+    """Match pandas.read_excel header preservation and collision-safe deduplication."""
+    initial: list[Any] = []
     for idx, val in enumerate(raw_header):
         is_empty = val is None or val == "" or (isinstance(val, float) and np.isnan(val))
-        base = f"Unnamed: {idx}" if is_empty else str(val)
-        if base not in used:
-            counts[base] = 0
-            used.add(base)
-            names.append(base)
+        initial.append(f"Unnamed: {idx}" if is_empty else val)
+
+    # Match pandas dedup_names: avoid colliding with any later explicit label.
+    all_labels: set[Any] = set(initial)
+    counts: dict[Any, int] = {}
+    used: set[Any] = set()
+    names: list[Any] = []
+    for label in initial:
+        if label not in used:
+            counts[label] = 0
+            used.add(label)
+            names.append(label)
             continue
-        suffix = counts.get(base, 0) + 1
-        candidate = f"{base}.{suffix}"
-        while candidate in used:
+        suffix = counts.get(label, 0) + 1
+        candidate = f"{label}.{suffix}"
+        while candidate in used or candidate in all_labels:
             suffix += 1
-            candidate = f"{base}.{suffix}"
-        counts[base] = suffix
+            candidate = f"{label}.{suffix}"
+        counts[label] = suffix
         used.add(candidate)
         names.append(candidate)
     return names
 
 
+def _is_na_cell(val: Any, na_tokens: frozenset[str], has_nonempty_na: bool) -> bool:
+    if isinstance(val, str):
+        return val in na_tokens
+    if (
+        has_nonempty_na
+        and isinstance(val, (int, float))
+        and not isinstance(val, bool)
+        and not (isinstance(val, float) and np.isnan(val))
+    ):
+        return str(val) in na_tokens
+    return False
+
+
 def _apply_na_tokens(rows: list[list[Any]], na_tokens: frozenset[str]) -> list[list[Any]]:
-    """Replace configured missing-value text tokens with NaN."""
+    """Replace configured missing-value text and numeric tokens with NaN."""
+    has_nonempty = bool(na_tokens - {""})
     return [
-        [np.nan if isinstance(val, str) and val in na_tokens else val for val in row]
+        [np.nan if _is_na_cell(val, na_tokens, has_nonempty) else val for val in row]
         for row in rows
     ]
 
@@ -131,7 +150,9 @@ class _XlrdBook:
         if options.skip_footer > 0:
             rows = rows[: -options.skip_footer]
         rows = _apply_na_tokens(rows, na_tokens)
-        return pd.DataFrame(rows)
+        if not rows:
+            return pd.DataFrame(columns=range(ws.ncols), dtype=object)
+        return pd.DataFrame(rows, dtype=object)
 
 
 def _open_xlrd_book(source: SourceHandle, primary_error: Exception) -> _XlrdBook:

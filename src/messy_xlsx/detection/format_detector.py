@@ -122,7 +122,7 @@ def _scan_ole2_directory(
             name_len = struct.unpack_from("<H", block, pos + 64)[0]
             if obj_type == 2 and 2 <= name_len <= 64:
                 name = block[pos : pos + name_len - 2].decode("utf-16-le", errors="ignore")
-                if name == "EncryptionInfo":
+                if name.casefold() == "encryptioninfo":
                     return True
         sector = _ole2_next_sector(stream, sector, sector_size, fat_sectors, fat_per_sector)
     return False

@@ -375,9 +375,10 @@ class XLSXHandler(FormatHandler):
 
     def _resolve_worksheet(self, wb: Any, sheet: str | None, file_desc: str) -> Any:
         if not sheet:
-            if not wb.worksheets:
+            sheets = getattr(wb, "_sheets", None) or wb.worksheets
+            if not sheets:
                 raise FormatError("Workbook contains no worksheets", file_path=file_desc)
-            return wb.worksheets[0]
+            return sheets[0]
         if sheet not in wb.sheetnames:
             raise FormatError(
                 f"Sheet '{sheet}' not found", file_path=file_desc, detected_format="xlsx"
@@ -386,6 +387,8 @@ class XLSXHandler(FormatHandler):
 
     def _read_worksheet(self, ws: Any, options: ParseOptions) -> list[list[Any]]:
         """Read only the requested sheet, including visibility and merge metadata."""
+        if not hasattr(ws, "_get_source"):
+            return []
         left, top, right, bottom = self._bounds(options.cell_range)
         with worksheet_parser(ws) as parser:
             rows = self._read_rows(parser, left, top, right, bottom)

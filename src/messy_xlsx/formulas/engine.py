@@ -13,7 +13,12 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-from openpyxl.utils import column_index_from_string, coordinate_to_tuple, get_column_letter
+from openpyxl.utils import (
+    column_index_from_string,
+    coordinate_to_tuple,
+    get_column_letter,
+    range_boundaries,
+)
 
 from messy_xlsx._excel_reader import WorkbookReader
 from messy_xlsx._source import SourceInput
@@ -33,7 +38,7 @@ from messy_xlsx.formulas.config import (
 # ============================================================================
 
 log = logging.getLogger(__name__)
-_INTERNAL_FILENAME = "workbook.xlsx"
+_INTERNAL_FILENAME = "__messy_xlsx_internal__.xlsx"
 _INTERNAL_BOOK_UPPER = _INTERNAL_FILENAME.upper()
 
 
@@ -75,8 +80,11 @@ def _unwrap_formula_value(
         if isinstance(value, ranges_cls):
             value = value.value
             continue
-        if hasattr(value, "shape") and value.shape and hasattr(value, "size") and value.size == 1:
-            value = value.flat[0]
+        if hasattr(value, "shape") and hasattr(value, "size") and value.size == 1:
+            inner = value.flat[0] if value.shape else value.item()
+            if inner is value:
+                break
+            value = inner
             continue
         break
     if isinstance(value, xl_error_cls):
@@ -111,16 +119,37 @@ def _wrap_custom_function(func: Callable[..., Any], *, ranges_cls: Any) -> Calla
     return wrapped
 
 
+def _array_follower_coords(worksheet: Any) -> set[tuple[int, int]]:
+    """Return non-anchor (row, col) coordinates covered by worksheet ArrayFormula ranges."""
+    followers: set[tuple[int, int]] = set()
+    for anchor_coord, ref in (getattr(worksheet, "array_formulae", None) or {}).items():
+        try:
+            anchor_pos = coordinate_to_tuple(anchor_coord.upper())
+            min_col, min_row, max_col, max_row = range_boundaries(ref)
+        except ValueError:
+            continue
+        if None in (min_col, min_row, max_col, max_row):
+            continue
+        for r in range(min_row, max_row + 1):
+            for c in range(min_col, max_col + 1):
+                if (r, c) != anchor_pos:
+                    followers.add((r, c))
+    return followers
+
+
 def _push_worksheet_cells(model: Any, worksheet: Any, ctx: dict[str, Any], sh_mod: Any) -> None:
     """Compile and add each cell independently so one unsupported cell never aborts loading."""
     ws, sctx = model.add_sheet(worksheet, ctx)
     references = model.references
     formula_references = model.formula_references(sctx)
     formula_ranges = model.formula_ranges(sctx)
+    followers = _array_follower_coords(ws)
     eval_ctx = {"external_links": model.external_links(sctx), **sctx}
     for row in ws.iter_rows():
         for cell in row:
             if not hasattr(cell, "value") or cell.value is None:
+                continue
+            if (cell.row, cell.column) in followers:
                 continue
             try:
                 compiled = model.compile_cell(cell, eval_ctx, references, formula_references)
@@ -164,6 +193,23 @@ def _bind_blocked_references(
             cell_cls(node_id, "=#REF!").compile().add(model.dsp)
 
 
+def _expand_cycle_keys(parsed: dict[str, Any]) -> list[tuple[str, str]]:
+    """Expand a single-cell or array-range parsed node into `(SHEET_UPPER, CELL_UPPER)` keys."""
+    sheet = parsed["sheet"].upper()
+    r1, r2, c1, c2 = parsed.get("r1"), parsed.get("r2"), parsed.get("c1"), parsed.get("c2")
+    if r1 and r2 and c1 and c2 and (r1 != r2 or c1 != c2):
+        min_r, max_r = int(r1), int(r2)
+        min_c = column_index_from_string(c1.upper())
+        max_c = column_index_from_string(c2.upper())
+        if (max_r - min_r + 1) * (max_c - min_c + 1) <= 10_000:
+            return [
+                (sheet, f"{get_column_letter(c)}{r}")
+                for r in range(min_r, max_r + 1)
+                for c in range(min_c, max_c + 1)
+            ]
+    return [(sheet, parsed["ref"].upper())]
+
+
 def _extract_circular_cells(
     model: Any,
     *,
@@ -179,7 +225,8 @@ def _extract_circular_cells(
     }
     circular: dict[tuple[str, str], list[str]] = {}
     for cycle in simple_cycles_fn(model.dsp.dmap.succ, skip_nodes=skip_nodes):
-        cells: list[tuple[str, str]] = []
+        refs: list[tuple[str, str]] = []
+        expanded_keys: list[tuple[str, str]] = []
         for node in cycle:
             if not isinstance(node, str) or node.startswith("="):
                 continue
@@ -189,12 +236,16 @@ def _extract_circular_cells(
                 continue
             if not parsed or not parsed.get("sheet") or not parsed.get("ref"):
                 continue
-            cells.append((parsed["sheet"].upper(), parsed["ref"].upper()))
-        if not cells:
+            filename = (parsed.get("filename") or "").upper()
+            if filename and filename != _INTERNAL_BOOK_UPPER:
+                continue
+            refs.append((parsed["sheet"].upper(), parsed["ref"].upper()))
+            expanded_keys.extend(_expand_cycle_keys(parsed))
+        if not refs:
             continue
-        chain = [f"{sheet}!{ref}" for sheet, ref in cells]
+        chain = [f"{sheet}!{ref}" for sheet, ref in refs]
         chain.append(chain[0])
-        for key in cells:
+        for key in expanded_keys:
             circular.setdefault(key, chain)
     return circular
 
@@ -204,8 +255,9 @@ def _index_solution(
     *,
     sh_mod: Any,
     ranges_cls: Any,
+    formula_outputs: set[str],
 ) -> tuple[dict[tuple[str, str], Any], dict[str, list[tuple[int, int, int, int, Any]]]]:
-    """Index single-cell and array-range outputs from a ``formulas`` ``Solution``."""
+    """Index single-cell and array-formula range outputs from a ``formulas`` ``Solution``."""
     cells: dict[tuple[str, str], Any] = {}
     ranges: dict[str, list[tuple[int, int, int, int, Any]]] = {}
     for key, val in solution.items():
@@ -222,7 +274,7 @@ def _index_solution(
         if not sheet or (filename and filename != _INTERNAL_BOOK_UPPER):
             continue
         r1, r2, c1, c2 = parsed.get("r1"), parsed.get("r2"), parsed.get("c1"), parsed.get("c2")
-        if r1 and r2 and c1 and c2:
+        if r1 and r2 and c1 and c2 and key in formula_outputs:
             if r1 == r2 and c1 == c2:
                 cells[(sheet, f"{c1}{r1}".upper())] = val
             else:
@@ -311,10 +363,14 @@ class FormulaEngine:
 
         raw_bytes = _read_source_bytes(source)
         buffer = BytesIO(raw_bytes)
-        reader = _FormulaWorkbookReader(buffer, read_only=False, data_only=False, keep_links=False)
-        reader.read()
-        loaded = reader.wb
+        reader: _FormulaWorkbookReader | None = None
+        loaded: Any = None
         try:
+            reader = _FormulaWorkbookReader(
+                buffer, read_only=False, data_only=False, keep_links=False
+            )
+            reader.read()
+            loaded = reader.wb
             model = self._formulas.ExcelModel()
             model.books[_INTERNAL_BOOK_UPPER] = {BOOK: loaded}
             book, ctx = model.add_book(
@@ -330,16 +386,24 @@ class FormulaEngine:
             _bind_blocked_references(
                 model, valid_sheets, sh_mod=sh, ranges_cls=Ranges, cell_cls=Cell
             )
-            model.finish(complete=False)
+            model.anchors()
+            model.assemble()
+            # Detect cycles BEFORE inverse_references(), which injects synthetic
+            # bidirectional sh.bypass edges for DefinedName references.
             circular = _extract_circular_cells(
                 model,
                 inv_ranges_cls=InvRangesAssembler,
                 simple_cycles_fn=simple_cycles,
                 ranges_cls=Ranges,
             )
+            model.inverse_references()
+            model.books[_INTERNAL_BOOK_UPPER].pop(BOOK, None)
             return model, circular
         finally:
-            loaded.close()
+            if loaded is not None:
+                loaded.close()
+            if reader is not None and getattr(reader, "archive", None) is not None:
+                reader.archive.close()
             buffer.close()
 
     def evaluate(
@@ -401,7 +465,10 @@ class FormulaEngine:
         solution = self._formulas_model.calculate()
         self._formulas_solution = solution
         self._cell_solutions, self._range_solutions = _index_solution(
-            solution, sh_mod=sh, ranges_cls=Ranges
+            solution,
+            sh_mod=sh,
+            ranges_cls=Ranges,
+            formula_outputs=set(self._formulas_model.cells),
         )
 
     def _lookup_solution(self, sheet: str, coord: str) -> tuple[bool, Any]:

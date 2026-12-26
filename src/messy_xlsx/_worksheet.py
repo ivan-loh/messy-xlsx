@@ -52,9 +52,15 @@ def share_workbook(
         and active is not None
         and (active.source is None or (source is not None and active.source is source))
     ):
-        if active.source is None and source is not None:
+        assigned = active.source is None and source is not None
+        if assigned:
             active.source = source
-        yield
+        try:
+            yield
+        except BaseException:
+            if assigned:
+                active.source = None
+            raise
         return
     with ExitStack() as resources:
         token = _active_book.set(_BookRead(resources, source=source) if enabled else None)
@@ -69,6 +75,8 @@ def native_workbook(
     source: SourceHandle, loader: Callable[..., CalamineWorkbook] | None = None
 ) -> Iterator[CalamineWorkbook]:
     """Bind reuse to a single handle, never to a filename or a caller's stream."""
+    if source.closed:
+        raise ValueError("Workbook is closed")
     book = _active_book.get()
     path = source.path
     if (
@@ -86,10 +94,11 @@ def native_workbook(
     identity = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
     if book.native is None or book.identity != identity:
         book.release()
+        opened = book.resources.enter_context(CalamineWorkbook.from_object(path))
         book.source = source
         book.identity = identity
-        book.native = book.resources.enter_context(CalamineWorkbook.from_object(path))
-        book.single_sheet = len(book.native.sheet_names) == 1
+        book.native = opened
+        book.single_sheet = len(opened.sheet_names) == 1
     yield book.native
 
 
@@ -106,6 +115,7 @@ class _SheetRead:
     name: str
     tables: bool = False
     native_tables: bool = True
+    native_safe: bool = False
     date_styles: bool = False
     decoded: CalamineSheet | None = None
     layout: StructureInfo | None = None
@@ -152,6 +162,28 @@ def share_worksheet(source: SourceHandle, name: str, *, tables: bool = False) ->
         _active_read.reset(token)
 
 
+def _verify_calamine_bounds(
+    source: SourceHandle, sheet: str | None, pending: _SheetRead | None
+) -> None:
+    """Validate worksheet XML & cell bounds before Calamine materializes a dense grid."""
+    layout = pending.layout if pending is not None else None
+    if layout is None and source.path is not None and sheet:
+        layout = get_structure_cache().get(source.path, sheet)
+    if layout is not None:
+        span = (layout.data_end_row - layout.data_start_row + 1) * (
+            layout.data_end_col - layout.data_start_col + 1
+        )
+        if span > _MAX_GRID_CELLS:
+            raise FormatError(
+                f"Worksheet cell span ({span}) exceeds grid limit ({_MAX_GRID_CELLS})",
+                file_path=source.description,
+                detected_format="xlsx",
+            )
+    native_verified = pending is not None and (pending.native_safe or pending.decoded is not None)
+    if not native_verified:
+        validate_worksheet(source, sheet)
+
+
 @contextmanager
 def calamine_sheet(
     source: SourceHandle, sheet: str | None, *, analyzing: bool = False
@@ -160,23 +192,7 @@ def calamine_sheet(
     pending = active_worksheet(source, sheet)
     decoded: CalamineSheet | None = None
     if not analyzing:
-        # A separate raw preview may follow analyze_excel for the same
-        # file. The path cache also checks the current file identity.
-        layout = pending.layout if pending is not None else None
-        if layout is None and source.path is not None and sheet:
-            layout = get_structure_cache().get(source.path, sheet)
-        if layout is not None:
-            span = (layout.data_end_row - layout.data_start_row + 1) * (
-                layout.data_end_col - layout.data_start_col + 1
-            )
-            if span > _MAX_GRID_CELLS:
-                raise FormatError(
-                    f"Worksheet cell span ({span}) exceeds grid limit ({_MAX_GRID_CELLS})",
-                    file_path=source.description,
-                    detected_format="xlsx",
-                )
-        else:
-            validate_worksheet(source, sheet)
+        _verify_calamine_bounds(source, sheet, pending)
         if pending is not None and pending.decoded is not None:
             decoded, pending.decoded = pending.decoded, None
     if decoded is None:
@@ -223,13 +239,15 @@ class _WorksheetParser(WorkSheetParser):
     def parse_row(self, row: Any) -> tuple[int, list[dict[str, Any]]]:
         """Honor explicit <c r> row numbers when <row> omits the optional r attribute."""
         has_r = "r" in row.attrib
+        has_dim_attrs = any(k not in ("r", "spans") and not k.startswith("{") for k in row.attrib)
         row_idx, cells = super().parse_row(row)
         if not has_r and cells and cells[0].get("row") is not None:
             actual_row = int(cells[0]["row"])
             if actual_row != row_idx:
-                attrs = self.row_dimensions.pop(str(row_idx), None)
-                if attrs is not None:
-                    self.row_dimensions[str(actual_row)] = attrs
+                if has_dim_attrs:
+                    attrs = self.row_dimensions.pop(str(row_idx), None)
+                    if attrs is not None:
+                        self.row_dimensions[str(actual_row)] = attrs
                 self.row_counter = actual_row
                 return actual_row, cells
         return row_idx, cells

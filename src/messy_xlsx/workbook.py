@@ -13,6 +13,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any, BinaryIO, Literal, overload
 
+import numpy as np
 import openpyxl
 import pandas as pd
 from openpyxl.utils import range_boundaries
@@ -34,6 +35,7 @@ from messy_xlsx.exceptions import FileError, FormatError
 from messy_xlsx.formulas.config import FormulaConfig, FormulaEvaluationMode
 from messy_xlsx.formulas.engine import FormulaEngine
 from messy_xlsx.models import EXCEL_ERRORS, CellValue, SheetConfig, SheetError, StructureInfo
+from messy_xlsx.normalization._sample import coerce_string_view, is_text_like_dtype
 from messy_xlsx.normalization.pipeline import NormalizationPipeline
 from messy_xlsx.parsing.base_handler import ParseOptions
 from messy_xlsx.parsing.csv_handler import csv_text_targets
@@ -355,6 +357,12 @@ class MessyWorkbook:
         if self._wb is None:
             raise FileError("Workbook not loaded — call _ensure_workbook() first")
         ws = self._wb[sheet]
+        if not hasattr(ws, "cell"):
+            raise FormatError(
+                f"Sheet '{sheet}' is not a worksheet and has no cells",
+                file_path=str(self._source_handle.description),
+                detected_format=self._format_info.format_type,
+            )
         cell = ws.cell(row, col)
 
         resolved_value = cell.value
@@ -383,10 +391,22 @@ class MessyWorkbook:
                     min_col, min_row, max_col, max_row = range_boundaries(ref)
                 except ValueError:
                     continue
-                if min_row <= row <= max_row and min_col <= col <= max_col:
+                if (
+                    min_col is not None
+                    and min_row is not None
+                    and max_col is not None
+                    and max_row is not None
+                    and min_row <= row <= max_row
+                    and min_col <= col <= max_col
+                ):
                     is_formula = True
+                    value_type = "f"
                     anchor_val = ws[anchor_coord].value
-                    if isinstance(anchor_val, ArrayFormula) and isinstance(anchor_val.text, str):
+                    if (
+                        isinstance(anchor_val, ArrayFormula)
+                        and isinstance(anchor_val.text, str)
+                        and anchor_val.text
+                    ):
                         text = anchor_val.text
                         formula = text if text.startswith("=") else f"={text}"
                     elif isinstance(anchor_val, str) and anchor_val.startswith("="):
@@ -452,6 +472,7 @@ class MessyWorkbook:
         detected_locale: str | None = None,
     ) -> pd.DataFrame:
         """Parse a sheet to DataFrame with normalization."""
+        self._ensure_open()
         config = config or self._sheet_config
         format_type = self.format_type
 
@@ -486,19 +507,38 @@ class MessyWorkbook:
         if not plan.normalize:
             return df
 
+        # Normalize Arrow string_view columns before row-slicing filters (array_take lacks string_view kernel).
+        if (plan.drop_regex or plan.drop_conditions) and not df.empty:
+            for idx in range(df.shape[1]):
+                series = df.iloc[:, idx]
+                coerced = coerce_string_view(series)
+                if coerced is not series:
+                    df = df.copy(deep=False)
+                    df.isetitem(idx, coerced)
+
         # Drop rows matching regex pattern (column-wise so ints never upcast to floats
         # and pd.NA / pd.NaT never stringify to "<NA>" / "NaT").
         if plan.drop_regex and not df.empty:
             pattern = re.compile(plan.drop_regex)
-            drop_mask = [False] * len(df)
+            drop_mask = np.zeros(len(df), dtype=bool)
             for idx in range(df.shape[1]):
                 series = df.iloc[:, idx]
-                valid = series.notna().to_numpy(dtype=bool, na_value=False)
-                for row_i, (is_valid, val) in enumerate(zip(valid, series, strict=True)):
-                    if is_valid and not drop_mask[row_i] and pattern.search(str(val)):
-                        drop_mask[row_i] = True
-            if any(drop_mask):
-                df = df.loc[[not m for m in drop_mask]].reset_index(drop=True)
+                if is_text_like_dtype(series.dtype):
+                    drop_mask |= series.str.contains(pattern, na=False).to_numpy(
+                        dtype=bool, na_value=False
+                    )
+                else:
+                    valid = series.notna().to_numpy(dtype=bool, na_value=False)
+                    drop_mask |= np.fromiter(
+                        (
+                            bool(is_valid and pattern.search(str(val)))
+                            for is_valid, val in zip(valid, series, strict=True)
+                        ),
+                        dtype=bool,
+                        count=len(df),
+                    )
+            if drop_mask.any():
+                df = df.loc[~drop_mask].reset_index(drop=True)
 
         # Drop rows matching column-value conditions without dropping pd.NA / pd.NaT rows.
         if plan.drop_conditions and not df.empty:
@@ -571,6 +611,7 @@ class MessyWorkbook:
 
     def _analyze_structure(self, sheet: str, config: SheetConfig | None = None) -> StructureInfo:
         """Analyze sheet structure."""
+        self._ensure_open()
         header_patterns = config.header_patterns if config else None
         return self._analyzer.analyze(
             self._source_handle,
@@ -689,15 +730,22 @@ class MessyWorkbook:
         self._cached_wb_source = None
         self._formula_loaded = False
         formula_engine = self.__dict__.pop("_formula_engine", None)
-        if formula_engine is not None:
-            formula_engine.close()
 
         close_error: BaseException | None = None
+        if formula_engine is not None:
+            try:
+                formula_engine.close()
+            except BaseException as error:
+                close_error = error
+
         if workbook is not None:
             try:
                 workbook.close()
             except BaseException as error:
-                close_error = error
+                if close_error is None:
+                    close_error = error
+                else:
+                    logger.debug("Workbook also failed to close", exc_info=True)
 
         if cached_workbook is not None:
             try:
@@ -738,6 +786,7 @@ class MessyWorkbook:
             raise close_error
 
     def __enter__(self) -> "MessyWorkbook":
+        self._ensure_open()
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:

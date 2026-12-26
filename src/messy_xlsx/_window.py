@@ -302,7 +302,7 @@ def native_table_mode(source: SourceHandle) -> Literal["plain", "dates"] | None:
                         chunk = carry + block
                         if requires_xml_text(chunk):
                             return None
-                        carry = block[-16:]
+                        carry = chunk[-16:]
                         validator.Parse(block, False)
                     validator.Parse(b"", True)
                 return mode

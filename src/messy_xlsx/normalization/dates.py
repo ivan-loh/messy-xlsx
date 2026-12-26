@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 
 from messy_xlsx.normalization._sample import (
+    coerce_string_view,
     is_text_like_dtype,
     non_null_sample,
     non_null_text,
@@ -27,10 +28,12 @@ EXCEL_DATE_MIN = 1
 _UNHINTED_EXCEL_DATE_MIN = 18264  # 1950-01-01; avoids converting years/counts without explicit hint
 EXCEL_DATE_MAX = 60000
 DOTTED_DATE = re.compile(r"\d{1,2}\.\d{1,2}\.\d{4}")
-_YEAR = re.compile(r"\d{4}")
+_YEAR = re.compile(r"(?<![-+\d])(?:18|19|20|21)\d{2}(?!\d)")
 _DATE_SEPARATOR = re.compile(r"[-./,]|\s.*\s", re.DOTALL)
 _NUMERIC_LIKE = re.compile(r"^[+-]?[\d,.\s]+%?$")
-_TIME_ONLY = re.compile(r"^\s*\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?\s*(?:[AaPp][Mm])?\s*$")
+_TIME_ONLY = re.compile(
+    r"^\s*\d{1,2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?\s*(?:[AaPp][Mm])?\s*(?:[Zz]|[+-]\d{2}:?\d{2})?\s*$"
+)
 _THREE_PART_DATE = re.compile(
     r"\b(?:\d{1,4}[-/.]\d{1,2}[-/.]\d{2,4}|\d{1,2}[-\s][A-Za-z]{3,9}[-\s,]\s*\d{2,4}"
     r"|[A-Za-z]{3,9}[-\s]\d{1,2}[,\s-]+\d{2,4})\b"
@@ -38,34 +41,104 @@ _THREE_PART_DATE = re.compile(
 _RELATIVE_DATE_WORDS = frozenset({"today", "now", "yesterday", "tomorrow"})
 
 _CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_TRAILING_PARENS = re.compile(r"\s*\([^)]*\)\s*$")
+_TRAILING_DIGITS = re.compile(r"(?<=[a-zA-Z])(?=\d+$)")
 
 # Head-noun and compound-phrase classification for date column names.
-_DATE_HEAD_TOKENS = frozenset(
+_UNCONDITIONAL_DATE_HEADS = frozenset(
     {
         "date",
         "dates",
         "datetime",
+        "datetimes",
         "timestamp",
         "timestamps",
         "ts",
+        "dob",
+        "birthdate",
+        "birthday",
+        "when",
+        "expiration",
+        "expiry",
+        "period",
+    }
+)
+_AMBIGUOUS_DATE_HEADS = frozenset(
+    {
         "created",
         "updated",
         "modified",
         "born",
         "expired",
-        "expiration",
-        "expiry",
         "due",
         "start",
         "started",
         "end",
         "ended",
-        "period",
-        "when",
-        "dob",
     }
 )
-_DATE_QUALIFIED_SUFFIXES = frozenset({"at", "on", "time"})
+_METRIC_OR_BOOL_PREFIXES = frozenset(
+    {
+        "amount",
+        "amt",
+        "balance",
+        "bal",
+        "total",
+        "sum",
+        "net",
+        "gross",
+        "fee",
+        "tax",
+        "price",
+        "cost",
+        "value",
+        "val",
+        "rate",
+        "pct",
+        "percent",
+        "qty",
+        "quantity",
+        "count",
+        "cnt",
+        "num",
+        "number",
+        "score",
+        "odometer",
+        "meter",
+        "miles",
+        "mileage",
+        "km",
+        "is",
+        "has",
+        "was",
+        "flag",
+    }
+)
+_NON_DATE_QUALIFIED_PREFIXES = frozenset(
+    {
+        "price",
+        "rate",
+        "value",
+        "val",
+        "balance",
+        "amount",
+        "amt",
+        "cost",
+        "fee",
+        "qty",
+        "quantity",
+        "units",
+        "hand",
+        "based",
+        "depends",
+        "stock",
+        "inventory",
+        "tax",
+        "discount",
+        "margin",
+        "weight",
+    }
+)
 _DURATION_PREFIXES = frozenset(
     {
         "lead",
@@ -101,6 +174,23 @@ _DURATION_PREFIXES = frozenset(
         "queue",
         "handle",
         "handling",
+        "cpu",
+        "query",
+        "changeover",
+        "flight",
+        "build",
+        "load",
+        "exec",
+        "execution",
+        "compile",
+        "render",
+        "fetch",
+        "sync",
+        "boot",
+        "dwell",
+        "lag",
+        "delay",
+        "takt",
     }
 )
 _DURATION_SINGLE_TOKENS = frozenset({"downtime", "overtime", "runtime", "uptime", "leadtime"})
@@ -191,7 +281,9 @@ _COMMON_DATE_FORMATS = [
 
 def _tokenize_column_name(col_name: str) -> list[str]:
     """Split snake_case, kebab-case, spaces, and camelCase into lowercase tokens."""
-    expanded = _CAMEL_BOUNDARY.sub(" ", col_name.strip())
+    stripped = _TRAILING_PARENS.sub("", col_name.strip())
+    expanded = _CAMEL_BOUNDARY.sub(" ", stripped)
+    expanded = _TRAILING_DIGITS.sub(" ", expanded)
     tokens = [part.lower() for part in re.split(r"[^a-zA-Z0-9]+", expanded) if part]
     while len(tokens) > 1 and tokens[-1].isdigit():
         tokens.pop()
@@ -206,13 +298,23 @@ def is_date_column_name(col_name: str) -> bool:
     head = tokens[-1]
     if head in _NON_DATE_HEAD_TOKENS or head in _DURATION_SINGLE_TOKENS:
         return False
-    if head in _DATE_HEAD_TOKENS:
+    if head in _UNCONDITIONAL_DATE_HEADS:
         return True
+    if head in _AMBIGUOUS_DATE_HEADS:
+        return not any(tok in _METRIC_OR_BOOL_PREFIXES for tok in tokens[:-1])
     if head == "time":
         return not (len(tokens) >= 2 and tokens[-2] in _DURATION_PREFIXES)
-    if head in _DATE_QUALIFIED_SUFFIXES:
-        return len(tokens) >= 2 and tokens[-2] in _DATE_HEAD_TOKENS
-    return False
+    if head in ("at", "on"):
+        return len(tokens) >= 2 and tokens[-2] not in _NON_DATE_QUALIFIED_PREFIXES
+    return tokens[0] in ("date", "datetime", "timestamp") and head not in (
+        "diff",
+        "format",
+        "range",
+        "part",
+        "str",
+        "string",
+        "text",
+    )
 
 
 def is_non_date_column_name(col_name: str) -> bool:
@@ -270,7 +372,9 @@ class DateNormalizer:
 
             is_date_hint = "TIMESTAMP" in hint or "DATE" in hint
             if is_text_like_dtype(dtype) or safe_is_object_dtype(dtype):
-                series = df.iloc[:, idx]
+                series = coerce_string_view(df.iloc[:, idx])
+                if series is not df.iloc[:, idx]:
+                    df.isetitem(idx, series)
                 date_format = self._text_date_format(series, str(col), hint=hint)
                 if date_format:
                     converted = self._convert_text_dates(series, date_format)
@@ -328,7 +432,11 @@ class DateNormalizer:
         """Check if column could be Excel serial dates (numeric check only)."""
         if is_text_like_dtype(series.dtype):
             return False
-        if not pd.api.types.is_numeric_dtype(series) or pd.api.types.is_bool_dtype(series):
+        if (
+            not pd.api.types.is_numeric_dtype(series)
+            or pd.api.types.is_bool_dtype(series)
+            or pd.api.types.is_complex_dtype(series)
+        ):
             return False
 
         sample = series.dropna()
@@ -374,7 +482,8 @@ class DateNormalizer:
             or self._column_name_suggests_date(col_name)
         ):
             return False
-        if not all(_is_safe_mixed_date_token(v) for v in str_sample):
+        non_missing = [v for v in str_sample if v.strip() not in self._missing]
+        if not non_missing or not all(_is_safe_mixed_date_token(v) for v in non_missing):
             return False
         try:
             parsed = pd.to_datetime(str_sample, errors="coerce", format="mixed")
@@ -441,6 +550,7 @@ class DateNormalizer:
         self, series: pd.Series, detected_format: str | None = None
     ) -> pd.Series:
         """Convert text dates to datetime."""
+        series = coerce_string_view(series)
         if not detected_format:
             sample = non_null_sample(series, 20).astype(str)
             detected_format = self._detect_date_format(sample)

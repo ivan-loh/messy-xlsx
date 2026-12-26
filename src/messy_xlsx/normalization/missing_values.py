@@ -117,6 +117,13 @@ class MissingValueHandler:
         """
         df = df.copy(deep=False)
 
+        # Normalize Arrow string_view columns upfront so pandas replace/dropna/mask never crash.
+        for idx in range(df.shape[1]):
+            series = df.iloc[:, idx]
+            coerced = coerce_string_view(series)
+            if coerced is not series:
+                df.isetitem(idx, coerced)
+
         if self.preserve_types:
             df = self._type_aware_replace(df)
         else:
@@ -163,8 +170,7 @@ class MissingValueHandler:
                 or safe_is_object_dtype(dtype)
                 or isinstance(dtype, pd.CategoricalDtype)
             ):
-                series = coerce_string_view(df.iloc[:, idx])
-                dtype = series.dtype
+                series = df.iloc[:, idx]
                 if not is_text_like_dtype(dtype):
                     values = dtype.categories if isinstance(dtype, pd.CategoricalDtype) else series
                     if pd.api.types.infer_dtype(values, skipna=True) not in (

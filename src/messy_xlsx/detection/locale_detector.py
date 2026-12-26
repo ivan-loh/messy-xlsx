@@ -22,7 +22,9 @@ EUROPEAN_FORMAT_PATTERNS = [
     r"\[\$€",
 ]
 
-_CURRENCY_RE = re.compile(r"\$|€|£|¥|₹|CHF|kr|zł")
+_CURRENCY_EDGE_LEAD = re.compile(r"^([+-]?)\s*(?:\$|€|£|¥|₹|CHF|kr|zł)\s*")
+_CURRENCY_EDGE_TRAIL = re.compile(r"\s*(?:\$|€|£|¥|₹|CHF|kr|zł)$")
+_SPACE_CHARS = re.compile(r"[\s\u00a0\u202f\u2007]+")
 _NUMERIC_CHARS = re.compile(r"^[+-]?[\d.,]+$")
 COMMA_DECIMAL_PATTERN = re.compile(
     r"^[+-]?(?:[1-9]\d{0,2}(?:\.\d{3})+,\d+|0,\d+|[1-9]\d{3,},\d+|[1-9]\d{0,2},(?:\d{1,2}|\d{4,}))$"
@@ -35,13 +37,17 @@ COMMA_THOUSANDS_PATTERN = re.compile(r"^[+-]?[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+|,\d
 
 
 def _clean_token(value: str) -> str | None:
-    """Strip accounting parens, currency symbols, and spaces before locale matching."""
+    """Strip outer accounting parens, boundary currency symbols, and Unicode spaces."""
     s = value.strip()
     if not s:
         return None
+    s = _CURRENCY_EDGE_LEAD.sub(r"\1", s)
+    s = _CURRENCY_EDGE_TRAIL.sub("", s).strip()
     if len(s) >= 2 and s[0] == "(" and s[-1] == ")":
         s = s[1:-1].strip()
-    s = _CURRENCY_RE.sub("", s).replace(" ", "").strip()
+        s = _CURRENCY_EDGE_LEAD.sub(r"\1", s)
+        s = _CURRENCY_EDGE_TRAIL.sub("", s).strip()
+    s = _SPACE_CHARS.sub("", s)
     if not s or not _NUMERIC_CHARS.match(s):
         return None
     return s

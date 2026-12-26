@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Callable, Iterable
 from io import BytesIO
 from posixpath import dirname, join, normpath
-from typing import IO, Any, NoReturn, TypeVar
+from typing import IO, Any, Literal, NoReturn, TypeVar
 from xml.parsers import expat
 from zipfile import BadZipFile, ZipFile, ZipInfo
 from zlib import error as ZlibError
 
 from defusedxml import ElementTree
 from openpyxl.packaging.relationship import get_rels_path
-from openpyxl.utils import coordinate_to_tuple
+from openpyxl.utils import coordinate_to_tuple, range_boundaries
 from openpyxl.xml.constants import PKG_REL_NS, REL_NS, SHEET_MAIN_NS
 
 from messy_xlsx._source import SourceHandle, SourceInput, describe_source
@@ -21,6 +22,8 @@ from messy_xlsx.exceptions import FileError, FormatError
 
 _T = TypeVar("_T")
 _TAG = re.compile(rb"<(?:[\w.-]+:)?(sheetView|pageSetup|sheet|c)(?=[\s/>])")
+_DTD_RE = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_ROOT_TAG_RE = re.compile(rb"<[A-Za-z_:]")
 _XML_WS = frozenset(b" \t\r\n")
 _ATTR_NAME_BYTE = frozenset(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_:.-")
 # Only retry malformed, bounded XML parts. Normal reads are always streamed.
@@ -34,6 +37,7 @@ _INVALID_PART = (
     KeyError,
     TypeError,
     ValueError,
+    OverflowError,
     SyntaxError,
     expat.ExpatError,
 )
@@ -41,6 +45,126 @@ _INVALID_PART = (
 
 def _forbid_xml_dtd(*_args: Any) -> NoReturn:
     raise ValueError("XML DTD and entity declarations are forbidden")
+
+
+def _reject_prolog_dtd(data: bytes) -> None:
+    """Reject XML DTD/entity declarations appearing before the document root element."""
+    sample = data[:65536]
+    if sample.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            sample = sample.decode("utf-16", errors="ignore").encode("utf-8")
+        except UnicodeError:
+            pass
+    root_match = _ROOT_TAG_RE.search(sample)
+    prolog = sample[: root_match.start()] if root_match else sample
+    if _DTD_RE.search(prolog):
+        _forbid_xml_dtd()
+
+
+class _ForbidDtdStream:
+    """Streaming wrapper that rejects XML prolog DTDs without buffering full worksheets."""
+
+    def __init__(self, stream: IO[bytes]) -> None:
+        self._stream = stream
+        self._checked = False
+        self._prefix = b""
+        self._offset = 0
+
+    def _check_prolog(self) -> None:
+        if self._checked:
+            return
+        self._checked = True
+        chunks: list[bytes] = []
+        total = 0
+        while total < 65536:
+            chunk = self._stream.read(min(8192, 65536 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            joined = b"".join(chunks)
+            if _ROOT_TAG_RE.search(joined) or _DTD_RE.search(joined):
+                _reject_prolog_dtd(joined)
+                self._prefix = joined
+                return
+        self._prefix = b"".join(chunks)
+        _reject_prolog_dtd(self._prefix)
+
+    def read(self, size: int = -1) -> bytes:
+        self._check_prolog()
+        if self._offset < len(self._prefix):
+            if size is None or size < 0:
+                head = self._prefix[self._offset :]
+                self._offset = len(self._prefix)
+                return head + self._stream.read()
+            end = min(len(self._prefix), self._offset + size)
+            head = self._prefix[self._offset : end]
+            self._offset = end
+            remaining = size - len(head)
+            if remaining > 0:
+                return head + self._stream.read(remaining)
+            return head
+        return self._stream.read() if (size is None or size < 0) else self._stream.read(size)
+
+    def readline(self, size: int = -1) -> bytes:
+        self._check_prolog()
+        if self._offset < len(self._prefix):
+            nl = self._prefix.find(b"\n", self._offset)
+            if nl >= 0:
+                end = nl + 1 if size < 0 else min(nl + 1, self._offset + size)
+                out = self._prefix[self._offset : end]
+                self._offset = end
+                return out
+            head = self._prefix[self._offset :]
+            self._offset = len(self._prefix)
+            if size >= 0 and len(head) >= size:
+                self._prefix = head[size:]
+                self._offset = 0
+                return head[:size]
+            rest_size = -1 if size < 0 else size - len(head)
+            return head + self._stream.readline(rest_size)
+        return self._stream.readline(size)
+
+    def close(self) -> None:
+        self._stream.close()
+
+    def __enter__(self) -> _ForbidDtdStream:
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+
+class SafeZipArchive:
+    """ZipFile proxy enforcing counting-stream caps on reads and DTD rejection on XML parts."""
+
+    def __init__(self, archive: ZipFile) -> None:
+        self._archive = archive
+
+    @staticmethod
+    def _is_xml_name(name: str | ZipInfo) -> bool:
+        filename = name.filename if isinstance(name, ZipInfo) else name
+        return filename.lower().endswith((".xml", ".rels"))
+
+    def read(self, name: str | ZipInfo, pwd: bytes | None = None) -> bytes:
+        data = read_bounded_part(self._archive, name, max_bytes=_MAX_REPAIR_BYTES, pwd=pwd)
+        if self._is_xml_name(name):
+            _reject_prolog_dtd(data)
+        return data
+
+    def open(
+        self, name: str | ZipInfo, mode: Literal["r", "w"] = "r", pwd: bytes | None = None
+    ) -> Any:
+        stream = self._archive.open(name, mode=mode, pwd=pwd)
+        if mode == "r" and self._is_xml_name(name):
+            return _ForbidDtdStream(stream)
+        return stream
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._archive, name)
 
 
 def safe_expat_parser() -> expat.XMLParserType:
@@ -281,11 +405,34 @@ def worksheet_paths(archive: ZipFile) -> dict[str, str]:
     return {name: target for name, (target, _is_chart) in sheet_targets(archive).items()}
 
 
-def _validate_stream_and_span(stream: IO[bytes]) -> None:
+def _parse_row_index(raw: str) -> int:
+    """Parse a positive finite worksheet row attribute."""
+    val = float(raw)
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError(f"Invalid row index: {raw!r}")
+    return int(val)
+
+
+def _check_merge_ref(ref: str | None) -> None:
+    if not ref:
+        return
+    left, top, right, bottom = range_boundaries(ref)
+    if (
+        left is not None
+        and top is not None
+        and right is not None
+        and bottom is not None
+        and (right - left + 1) * (bottom - top + 1) > _MAX_GRID_CELLS
+    ):
+        raise ValueError("Worksheet merged range exceeds grid limit")
+
+
+def _validate_stream_and_span(stream: IO[bytes], *, check_merges: bool = False) -> None:
     """Validate worksheet XML syntax, forbid DTDs, and bound populated dense-grid span."""
     row_tags = _sheet_tags("row")
     cell_tags = _sheet_tags("c")
     populated_tags = _sheet_tags("v") | _sheet_tags("is")
+    merge_tags = _sheet_tags("mergeCell")
     cur_row = cur_col = cell_row = cell_col = 0
     bounds = [0, 0, 0, 0]  # min_row, min_col, max_row, max_col
 
@@ -302,7 +449,7 @@ def _validate_stream_and_span(stream: IO[bytes]) -> None:
     def start(tag: str, attrs: dict[str, str]) -> None:
         nonlocal cur_row, cur_col, cell_row, cell_col
         if tag in row_tags:
-            cur_row = int(float(attrs["r"])) if "r" in attrs else cur_row + 1
+            cur_row = _parse_row_index(attrs["r"]) if "r" in attrs else cur_row + 1
             cur_col = 0
         elif tag in cell_tags:
             ref = attrs.get("r")
@@ -314,10 +461,21 @@ def _validate_stream_and_span(stream: IO[bytes]) -> None:
                 cell_row, cell_col = cur_row, cur_col
         elif tag in populated_tags:
             record_populated()
+        elif check_merges and tag in merge_tags:
+            _check_merge_ref(attrs.get("ref"))
 
     parser = safe_expat_parser()
     parser.StartElementHandler = start
     parser.ParseFile(stream)
+
+
+def validate_worksheet_merges(archive: Any, target: str) -> None:
+    """Validate worksheet DTDs and merge-cell spans before DOM read_only=False loading."""
+    read_xml_part(
+        archive,
+        target,
+        lambda stream: _validate_stream_and_span(stream, check_merges=True),
+    )
 
 
 def validate_worksheet(source: SourceHandle, sheet: str | None) -> None:

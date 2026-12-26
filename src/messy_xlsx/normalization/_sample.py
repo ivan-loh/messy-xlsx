@@ -68,6 +68,7 @@ def non_null_sample(series: pd.Series, size: int) -> pd.Series:
 
 def non_null_text(series: pd.Series, size: int) -> list[str]:
     """Avoid pandas slicing and re-casting short, already-string columns."""
+    series = coerce_string_view(series)
     if isinstance(series.dtype, pd.StringDtype) and len(series) <= 512:
         values = series.to_numpy(dtype=object, na_value=None)
         return list(islice((v for v in values if v is not None), size))

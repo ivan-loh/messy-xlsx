@@ -80,24 +80,6 @@ TEXT_ID_PATTERNS = [
     r".*swift.*",
 ]
 
-DATE_PATTERNS = [
-    r".*date.*",
-    r".*time.*",
-    r".*timestamp.*",
-    r".*when.*",
-    r".*created.*",
-    r".*modified.*",
-    r".*updated.*",
-    r".*due.*",
-    r".*start.*",
-    r"(?:.*[^a-z])?end(?:$|[^a-z])",
-    r".*period.*",
-    r".*born.*",
-    r".*birth.*",
-    r".*expir.*",
-    r".*valid.*",
-]
-
 # Standalone temporal component names should be treated as numeric, not dates.
 # "year", "month", "day" by themselves are typically numeric columns (e.g., year=2024).
 # Only compound names like "birth_date" or "start_day" should be treated as dates.
